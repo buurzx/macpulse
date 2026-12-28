@@ -1,13 +1,14 @@
 use super::{i18n::labels, inspector::*, table::*, telemetry::*, theme::*};
 #[rustfmt::skip]
 use crate::{
-    actions::{ActionKind, DeepScanData, PlannedAction, apply_deep_scan, execute_action, plan_action, run_deep_scan},
+    actions::{ActionKind, DeepScanData, PlannedAction, apply_deep_scan, execute_action, execute_action_with_session, plan_action, run_deep_scan_session},
     audit::{VerdictTone, apply_audit, build_verdict, detect_orphan, installed_app_names, store::*},
     collect::{Collector, proc_net::NetTracker}, model::{AuditEntry, FilterTab, Lang, Snapshot, ThemeId, TrustStatus},
+    session::{DEFAULT_TTL, DeepScanSession},
 };
 use eframe::{egui::*, icon_data::IconDataExt};
 #[rustfmt::skip]
-use std::{collections::HashSet, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
+use std::{collections::HashSet, io, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, PoisonError, TryLockError, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
 
 const SCREENSHOT_TIMEOUT_SECS: f64 = 10.0;
 const SCREENSHOT_SETTLE_FRAMES: u8 = 2;
@@ -33,8 +34,15 @@ fn step_index(len: usize, current: Option<usize>, delta: isize) -> Option<usize>
     Some(current.map_or(0, |i| i.saturating_add_signed(delta).min(last)))
 }
 
-#[rustfmt::skip]
-enum Update { HostRam(f64), Deep(Result<DeepScanData, String>), Action(Result<String, String>) }
+enum Update {
+    HostRam(f64),
+    DeepStarted(Result<(DeepScanSession, DeepScanData), String>),
+    Deep(Result<DeepScanData, String>),
+    Action {
+        result: Result<String, String>,
+        used_session: bool,
+    },
+}
 
 #[rustfmt::skip]
 struct Background {
@@ -85,6 +93,7 @@ pub struct MacPulseApp {
     snapshot: Snapshot, history: TelemetryHistory, installed_apps: Vec<String>, host_ram_gb: f64,
     active_filter: FilterTab, search_query: String, focus_search: bool, show_apple_system: bool, paused: bool,
     deep_scan: bool, deep_scan_busy: bool, deep_scan_data: Option<DeepScanData>,
+    deep_scan_session: Option<Arc<Mutex<DeepScanSession>>>, deep_scan_deadline: Option<Instant>,
     sort_col: SortColumn, sort_dir: SortDir,
     expanded_groups: HashSet<String>, selected_group: Option<String>,
     pub selected_id: Option<String>,
@@ -112,6 +121,7 @@ impl MacPulseApp {
             state, state_path, quarantine_dir, snapshot, history: TelemetryHistory::default(), installed_apps: Vec::new(),
             host_ram_gb: 0.0, active_filter: FilterTab::All, search_query: String::new(), focus_search: false,
             show_apple_system: false, paused: false, deep_scan: false, deep_scan_busy: false, deep_scan_data: None,
+            deep_scan_session: None, deep_scan_deadline: None,
             sort_col: SortColumn::Traffic, sort_dir: SortDir::Desc, selected_id: None, note_draft: String::new(),
             expanded_groups: HashSet::new(), selected_group: None,
             pending_confirm: None, toast: (String::new(), VerdictTone::Info), background: None, screenshot: None,
@@ -152,6 +162,15 @@ impl MacPulseApp {
         }
     }
     fn refresh(&self) { if let Some(bg) = &self.background { let _ = bg.refresh.try_send(()); } }
+    fn refresh_deep_scan(&mut self) {
+        if let (Some(bg), Some(session)) = (&self.background, &self.deep_scan_session)
+            && !self.deep_scan_busy && !bg.action_busy
+        {
+            self.deep_scan_busy = true;
+            let session = Arc::clone(session);
+            bg.run(move || Update::Deep(with_deep_scan_session(&session, run_deep_scan_session)));
+        }
+    }
     fn entry(&self) -> Option<&AuditEntry> { let id = self.selected_id.as_deref()?; self.snapshot.entries.iter().find(|e| e.id == id) }
     fn trust_keys(entry: &AuditEntry) -> impl Iterator<Item = &str> { std::iter::once(entry.id.as_str()).chain(entry.autostart.iter().map(|item| item.label.as_str())) }
     fn note<'a>(&'a self, entry: &'a AuditEntry) -> Option<&'a Option<String>> { Self::trust_keys(entry).find_map(|key| self.state.trusted.get(key)) }
@@ -175,7 +194,22 @@ impl MacPulseApp {
             .inspect_err(|err| self.error("Действие недоступно", "Action unavailable", err)).ok()
     }
     fn execute(&mut self, plan: PlannedAction) {
-        if let Some(bg) = &mut self.background { bg.action_busy = true; bg.run(move || Update::Action(execute_action(&plan))); }
+        let session = if plan.requires_admin && self.deep_scan_remaining().is_some() {
+            self.deep_scan_session.clone()
+        } else {
+            None
+        };
+        if let Some(bg) = &mut self.background {
+            bg.action_busy = true;
+            bg.run(move || {
+                let result = if let Some(session) = &session {
+                    with_deep_scan_session(session, |guard| execute_action_with_session(&plan, guard))
+                } else {
+                    execute_action(&plan)
+                };
+                Update::Action { result, used_session: session.is_some() }
+            });
+        }
     }
     pub fn apply_inspector_event(&mut self, event: InspectorEvent) {
         use InspectorEvent::*;
@@ -210,12 +244,57 @@ impl MacPulseApp {
     }
     fn toggle_deep_scan(&mut self) {
         if self.deep_scan {
-            (self.deep_scan, self.deep_scan_data) = (false, None);
-            if let Some(base) = self.base_snapshot.take() { self.snapshot = base; self.audit(); }
+            self.close_deep_scan(false);
         } else if let Some(bg) = &self.background && !self.deep_scan_busy && !bg.action_busy {
-            self.deep_scan_busy = true; bg.run(|| Update::Deep(run_deep_scan()));
+            self.deep_scan_busy = true;
+            bg.run(|| Update::DeepStarted(DeepScanSession::start(DEFAULT_TTL).and_then(|mut session| {
+                let data = run_deep_scan_session(&mut session)?;
+                Ok((session, data))
+            })));
             self.status("Запрошено сканирование", "Deep Scan requested");
         }
+    }
+    fn close_deep_scan(&mut self, expired: bool) {
+        if let Some(session) = self.deep_scan_session.take() && let Ok(mut guard) = session.try_lock() {
+            guard.close();
+        }
+        // If a task holds the lock, dropping its last Arc closes the helper when it returns.
+        self.deep_scan_deadline = None;
+        (self.deep_scan, self.deep_scan_data) = (false, None);
+        if let Some(base) = self.base_snapshot.take() { self.snapshot = base; self.audit(); }
+        if expired {
+            self.status("Сессия сканирования истекла", "Deep Scan session expired");
+        } else {
+            self.status("Сканирование отключено", "Deep Scan off");
+        }
+    }
+    fn deep_scan_remaining(&mut self) -> Option<Duration> {
+        let session = self.deep_scan_session.as_ref()?;
+        let remaining = match session.try_lock() {
+            Ok(guard) if !guard.is_expired() => guard.remaining(),
+            Ok(_) | Err(TryLockError::Poisoned(_)) => Duration::ZERO,
+            // Never wait on a privileged request just to paint the header.
+            Err(TryLockError::WouldBlock) => self.deep_scan_deadline?.saturating_duration_since(Instant::now()),
+        };
+        if remaining.is_zero() {
+            self.close_deep_scan(true);
+            None
+        } else {
+            Some(remaining)
+        }
+    }
+    fn session_error(&mut self, ru: &str, en: &str, err: &str) {
+        if self.deep_scan_session.is_some() {
+            if self.deep_scan_remaining().is_none() { return; }
+            if session_disconnected(err) { self.close_deep_scan(false); }
+        }
+        self.error(ru, en, err);
+    }
+    fn replace_deep_scan_data(&mut self, data: DeepScanData) {
+        if let Some(base) = self.base_snapshot.take() { self.snapshot = base; }
+        // A one-shot counter sample cannot produce rates; retain only the metadata.
+        self.deep_scan_data = Some(DeepScanData { bytes_by_pid: Default::default(), ..data });
+        self.merge_deep_scan();
     }
     fn merge_deep_scan(&mut self) {
         if let Some(data) = &self.deep_scan_data {
@@ -228,17 +307,35 @@ impl MacPulseApp {
         while let Some(update) = self.background.as_ref().and_then(|bg| bg.updates.try_recv().ok()) {
             match update {
                 Update::HostRam(ram) => self.host_ram_gb = ram,
-                Update::Deep(Ok(data)) => {
-                    // A one-shot counter sample cannot produce rates; retain only the metadata.
-                    self.deep_scan_data = Some(DeepScanData { bytes_by_pid: Default::default(), ..data });
-                    (self.deep_scan_busy, self.deep_scan) = (false, true); self.merge_deep_scan();
-                    self.status("Сканирование завершено", "Deep Scan complete");
+                Update::DeepStarted(result) => {
+                    self.deep_scan_busy = false;
+                    match result {
+                        Ok((session, data)) => {
+                            self.deep_scan_deadline = Some(Instant::now() + session.remaining());
+                            self.deep_scan_session = Some(Arc::new(Mutex::new(session)));
+                            self.deep_scan = true;
+                            self.replace_deep_scan_data(data);
+                            self.status("Сканирование активно (5:00)", "Deep Scan active (5:00)");
+                        }
+                        Err(err) => self.error("Сканирование не выполнено", "Deep Scan failed", &err),
+                    }
                 }
-                Update::Deep(Err(err)) => { self.deep_scan_busy = false; self.error("Сканирование не выполнено", "Deep Scan failed", &err); }
-                Update::Action(result) => {
+                Update::Deep(result) => {
+                    self.deep_scan_busy = false;
+                    if self.deep_scan_session.is_none() { continue; }
+                    match result {
+                        Ok(data) => {
+                            self.replace_deep_scan_data(data);
+                            self.status("Данные сканирования обновлены", "Deep Scan refreshed");
+                        }
+                        Err(err) => self.session_error("Сканирование не выполнено", "Deep Scan failed", &err),
+                    }
+                }
+                Update::Action { result, used_session } => {
                     if let Some(bg) = &mut self.background { bg.action_busy = false; }
                     match result {
                         Ok(_) => { self.status("Действие выполнено", "Action complete"); self.refresh(); }
+                        Err(err) if used_session => self.session_error("Действие не выполнено", "Action failed", &err),
                         Err(err) => self.error("Действие не выполнено", "Action failed", &err),
                     }
                 }
@@ -305,7 +402,11 @@ impl MacPulseApp {
         if key(Key::T) { self.apply_inspector_event(InspectorEvent::ToggleTrust); }
         if key(Key::D) { self.toggle_deep_scan(); }
         if key(Key::S) { self.show_apple_system ^= true; }
-        if key(Key::R) { self.refresh(); self.status("Запрошено обновление", "Refresh requested"); }
+        if key(Key::R) {
+            self.refresh();
+            self.refresh_deep_scan();
+            self.status("Запрошено обновление", "Refresh requested");
+        }
         if key(Key::L) { self.toggle_lang(); }
         let delta = isize::from(key(Key::ArrowDown)) - isize::from(key(Key::ArrowUp));
         let disclosure = [Key::ArrowRight, Key::ArrowLeft].into_iter().find(|&arrow| key(arrow));
@@ -327,6 +428,46 @@ impl MacPulseApp {
             }
         }
         self.active_filter = render_filter_bar(ui, p, lang, self.active_filter, all, counts, &mut self.search_query, std::mem::take(&mut self.focus_search));
+    }
+}
+
+fn session_disconnected(err: &str) -> bool {
+    // The session client returns stringified read/write failures and parses EOF as JSON.
+    if err.starts_with("EOF while parsing ") {
+        return true;
+    }
+    let Some(errno) = err
+        .strip_suffix(')')
+        .and_then(|err| err.rsplit_once(" (os error "))
+        .and_then(|(_, errno)| errno.parse().ok())
+    else {
+        return false;
+    };
+    let error = io::Error::from_raw_os_error(errno);
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+    ) && error.to_string() == err
+}
+
+fn with_deep_scan_session<T>(
+    session: &Mutex<DeepScanSession>,
+    operation: impl FnOnce(&mut DeepScanSession) -> Result<T, String>,
+) -> Result<T, String> {
+    operation(&mut *session.lock().map_err(|err| err.to_string())?)
+}
+
+impl Drop for MacPulseApp {
+    fn drop(&mut self) {
+        if let Some(session) = self.deep_scan_session.take() {
+            session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .close();
+        }
     }
 }
 
@@ -450,6 +591,8 @@ impl eframe::App for MacPulseApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         let (delta, disclosure) = self.hotkeys(ctx);
+        let deep_scan_remaining = self.deep_scan_remaining();
+        if deep_scan_remaining.is_some() { ctx.request_repaint_after(Duration::from_secs(1)); }
         let theme = self.state.theme;
         if self.applied_theme != Some(theme) { apply_theme(ctx, theme); self.applied_theme = Some(theme); }
         let (p, lang) = (Palette::for_theme(theme), self.state.lang);
@@ -471,7 +614,7 @@ impl eframe::App for MacPulseApp {
             });
         });
         CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(16)).show(ctx, |ui| {
-            let header = render_header(ui, &p, &self.snapshot, self.show_apple_system, lang, theme, self.paused, self.deep_scan);
+            let header = render_header(ui, &p, &self.snapshot, self.show_apple_system, lang, theme, self.paused, deep_scan_remaining);
             self.show_apple_system = header.show_apple_system;
             if header.lang != lang { self.toggle_lang(); }
             if header.theme != theme { self.set_theme(header.theme); ctx.request_repaint(); }

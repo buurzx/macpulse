@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use eframe::egui::{self, Color32};
 use macpulse::{
     model::{AuditEntry, FilterTab, InterfaceBadge, Lang, Snapshot, SystemTelemetry, ThemeId},
@@ -110,7 +112,7 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
         apply_theme(&ctx, theme);
         let mut snapshot = Snapshot::default();
         snapshot.telemetry.hidden_apple_count = 148;
-        let frame = |width, events| {
+        let frame = |width, events, remaining| {
             let mut height = 0.0;
             let mut actions = Default::default();
             let output = ctx.run(retina_input(width, events), |ctx| {
@@ -119,7 +121,7 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
                     .show(ctx, |ui| {
                         let top = ui.next_widget_position().y;
                         actions = render_header(
-                            ui, &palette, &snapshot, false, lang, theme, false, false,
+                            ui, &palette, &snapshot, false, lang, theme, false, remaining,
                         );
                         height = ui.next_widget_position().y - top;
                     });
@@ -140,7 +142,7 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
             l.deep_scan,
         ];
         for width in [920.0, 1148.0] {
-            let (output, height, _) = frame(width, vec![]);
+            let (output, height, _) = frame(width, vec![], None);
             assert!(height <= 44.0, "{lang:?} at {width}: {height}px");
             let rects = captions.map(|text| text_rect(&output, text));
             assert!(
@@ -156,7 +158,7 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
             assert!(rects[8].right() > width - 12.0, "{lang:?} at {width}");
         }
 
-        let (narrow, height, _) = frame(828.0, vec![]);
+        let (narrow, height, _) = frame(828.0, vec![], None);
         assert!(height <= 68.0, "{lang:?} at 828: {height}px");
         assert!(text_rect(&narrow, l.deep_scan).top() > text_rect(&narrow, &apple).bottom());
         assert!(captions.iter().all(|caption| {
@@ -164,7 +166,15 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
             rect.left() >= 0.0 && rect.right() <= 828.0
         }));
 
-        let (output, _, initial) = frame(1148.0, vec![]);
+        let (active, _, _) = frame(920.0, vec![], Some(Duration::from_secs(292)));
+        let countdown = match lang {
+            Lang::Ru => "● Сканирование 4:52",
+            Lang::En => "● Deep Scan 4:52",
+        };
+        assert!(text_rect(&active, countdown).right() > 908.0);
+        assert!(!painted_text(&active).any(|text| text.galley.text() == l.deep_scan));
+
+        let (output, _, initial) = frame(1148.0, vec![], None);
         let other_lang = if lang == Lang::Ru { Lang::En } else { Lang::Ru };
         let other_label = if lang == Lang::Ru { "EN" } else { "RU" };
         for (caption, expected) in [
@@ -211,8 +221,12 @@ fn desktop_header_stays_on_one_row_and_routes_controls() {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
-            frame(1148.0, vec![Event::PointerMoved(pos), button(true)]);
-            assert_eq!(frame(1148.0, vec![button(false)]).2, expected, "{caption}");
+            frame(1148.0, vec![Event::PointerMoved(pos), button(true)], None);
+            assert_eq!(
+                frame(1148.0, vec![button(false)], None).2,
+                expected,
+                "{caption}"
+            );
         }
     }
 }
@@ -575,7 +589,7 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
                     Lang::Ru,
                     ThemeId::Tokyo,
                     false,
-                    false,
+                    None,
                 );
                 clicked = render_telemetry_strip(
                     ui,

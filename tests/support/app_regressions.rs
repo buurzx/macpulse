@@ -150,7 +150,10 @@ fn deep_scan_enriches_live_ticks_without_replacing_root_rates_or_history() {
         .as_ref()
         .unwrap()
         .send
-        .send(Update::Deep(Ok(data)))
+        .send(Update::DeepStarted(Ok((
+            DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap(),
+            data,
+        ))))
         .unwrap();
     harness.app.drain();
     assert_eq!(harness.app.snapshot.entries[0].rx_kbps, 5.0);
@@ -161,4 +164,159 @@ fn deep_scan_enriches_live_ticks_without_replacing_root_rates_or_history() {
         assert_eq!((root.rx_kbps, root.tx_kbps), (rx, tx));
     }
     assert_eq!(harness.app.history.per_entry["pid:23"], [10.0, 13.0]);
+}
+
+#[test]
+fn refresh_reuses_the_session_after_a_command_error_and_replaces_the_overlay() {
+    let mut base = root_snapshot(7.0, 3.0);
+    // This PID cannot belong to a live macOS process in the refresh results.
+    base.entries[0].pid = Some(2_000_000_000);
+    let mut harness = Harness::new(base.clone());
+    let session = DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap();
+    let data = parse_deep_scan_output(
+        "===LSOF===\ndaemon 2000000000 root 1u IPv4 0x123 0t0 TCP *:8080 (LISTEN)\n",
+    );
+    let send = harness.app.background.as_ref().unwrap().send.clone();
+    send.send(Update::DeepStarted(Ok((session, data)))).unwrap();
+    harness.tick(base, vec![]);
+    let app = &mut harness.app;
+    app.state.lang = Lang::En;
+    assert_eq!(app.snapshot.entries[0].ports[0].port, 8080);
+    let session = Arc::clone(app.deep_scan_session.as_ref().unwrap());
+    let result = with_deep_scan_session(&session, |guard| {
+        guard.kill_pid(2_000_000_000).map(|()| String::new())
+    });
+    let err = result.as_ref().unwrap_err();
+    assert_eq!(err, "Unknown or protected process");
+    send.send(Update::Action {
+        result,
+        used_session: true,
+    })
+    .unwrap();
+    app.drain();
+    assert_eq!(app.toast.0, "Action failed: Unknown or protected process");
+    assert!(app.deep_scan);
+    assert_eq!(app.snapshot.entries[0].ports[0].port, 8080);
+
+    let ctx = Context::default();
+    let _ = ctx.run(
+        RawInput {
+            events: vec![Event::Key {
+                key: Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            app.hotkeys(ctx);
+        },
+    );
+    let update = app
+        .background
+        .as_ref()
+        .unwrap()
+        .updates
+        .recv_timeout(Duration::from_secs(15))
+        .expect("refresh result from the local helper");
+    send.send(update).unwrap();
+    app.drain();
+    assert!(app.snapshot.entries[0].ports.is_empty());
+    assert!(app.deep_scan);
+
+    app.toggle_deep_scan();
+    assert!(session.lock().unwrap().is_expired());
+    assert!(!app.deep_scan);
+    assert_eq!(app.snapshot.entries[0].rx_kbps, 7.0);
+    assert!(app.snapshot.entries[0].ports.is_empty());
+
+    send.send(Update::Deep(Ok(DeepScanData::default())))
+        .unwrap();
+    app.drain();
+    assert!(app.deep_scan_data.is_none());
+}
+
+#[test]
+fn lost_helper_connection_clears_the_overlay_and_reports_the_error() {
+    let eof = serde_json::from_slice::<serde_json::Value>(b"")
+        .unwrap_err()
+        .to_string();
+    let broken_pipe = io::Error::from_raw_os_error(32).to_string(); // Darwin EPIPE.
+    for (update, message) in [
+        (
+            Update::Deep(Err(eof.clone())),
+            format!("Deep Scan failed: {eof}"),
+        ),
+        (
+            Update::Action {
+                result: Err(broken_pipe.clone()),
+                used_session: true,
+            },
+            format!("Action failed: {broken_pipe}"),
+        ),
+    ] {
+        let mut harness = Harness::new(root_snapshot(5.0, 2.0));
+        let session = DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap();
+        let data = parse_deep_scan_output(
+            "===LSOF===\ndaemon 23 root 1u IPv4 0x123 0t0 TCP *:8080 (LISTEN)\n",
+        );
+        let app = &mut harness.app;
+        app.state.lang = Lang::En;
+        let send = app.background.as_ref().unwrap().send.clone();
+        send.send(Update::DeepStarted(Ok((session, data)))).unwrap();
+        app.drain();
+        assert_eq!(app.snapshot.entries[0].ports[0].port, 8080);
+
+        send.send(update).unwrap();
+        app.drain();
+        assert!(!app.deep_scan);
+        assert!(app.deep_scan_session.is_none());
+        assert!(app.snapshot.entries[0].ports.is_empty());
+        assert_eq!(app.toast, (message, VerdictTone::Danger));
+    }
+}
+
+#[test]
+fn expired_session_clears_the_overlay_and_reports_expiry_in_both_languages() {
+    for (lang, message) in [
+        (Lang::Ru, "Сессия сканирования истекла"),
+        (Lang::En, "Deep Scan session expired"),
+    ] {
+        let mut harness = Harness::new(root_snapshot(5.0, 2.0));
+        let session = DeepScanSession::start_local_for_test(Duration::from_millis(10)).unwrap();
+        thread::sleep(session.remaining());
+        let data = parse_deep_scan_output(
+            "===LSOF===\ndaemon 23 root 1u IPv4 0x123 0t0 TCP *:8080 (LISTEN)\n",
+        );
+        let app = &mut harness.app;
+        app.state.lang = lang;
+        app.background
+            .as_ref()
+            .unwrap()
+            .send
+            .send(Update::DeepStarted(Ok((session, data))))
+            .unwrap();
+        app.drain();
+        assert_eq!(app.snapshot.entries[0].ports[0].port, 8080);
+
+        assert_eq!(app.deep_scan_remaining(), None);
+        assert!(!app.deep_scan);
+        assert!(app.deep_scan_session.is_none());
+        assert!(app.deep_scan_data.is_none());
+        assert!(app.snapshot.entries[0].ports.is_empty());
+        assert_eq!(app.toast, (message.into(), VerdictTone::Info));
+    }
+}
+
+#[test]
+fn dropping_the_app_closes_the_session_even_with_another_owner() {
+    let mut app = Harness::new(Snapshot::default()).app;
+    let session = Arc::new(Mutex::new(
+        DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap(),
+    ));
+    app.deep_scan_session = Some(Arc::clone(&session));
+    drop(app);
+    assert!(session.lock().unwrap().is_expired());
 }

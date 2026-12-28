@@ -1,7 +1,11 @@
 use super::{i18n::*, theme::*};
 use crate::model::{FilterTab, InterfaceBadge, Lang, Snapshot, ThemeId};
 use eframe::egui::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 #[derive(Debug, Default)]
 pub struct TelemetryHistory {
     pub rx_kbps: VecDeque<f64>,
@@ -98,7 +102,7 @@ fn segment<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, value: &mut T, choice:
 
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
-pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_system: bool, lang: Lang, theme: ThemeId, paused: bool, deep_scan: bool) -> HeaderActions {
+pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_system: bool, lang: Lang, theme: ThemeId, paused: bool, deep_scan_remaining: Option<Duration>) -> HeaderActions {
     let l = labels(lang);
     let mut actions = HeaderActions { show_apple_system, lang, theme, paused, deep_scan_clicked: false };
     let neutral_hover = Color32::from_white_alpha(20);
@@ -118,7 +122,13 @@ pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_s
         // Right-to-left placement keeps Deep Scan flush with the right edge.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (text, color) = if deep_scan { (l.deep_active, p.green) } else { (l.deep_scan, p.amber) };
+            let (text, color) = if let Some(rem) = deep_scan_remaining {
+                let base = match lang { Lang::Ru => "Сканирование", Lang::En => "Deep Scan" };
+                let secs = rem.as_secs();
+                (Cow::Owned(format!("● {} {}:{:02}", base, secs / 60, secs % 60)), p.green)
+            } else {
+                (Cow::Borrowed(l.deep_scan), p.amber)
+            };
             let scan = Button::new(RichText::new(text).size(11.0).color(color).strong());
             actions.deep_scan_clicked = pill_button(ui, scan, 7, color.gamma_multiply(0.14), color.gamma_multiply(0.24), true).clicked();
             let pause = Button::new(if paused { l.resume } else { l.pause });
