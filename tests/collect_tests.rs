@@ -65,9 +65,9 @@ fn darwin_ps_resolves_long_executable_path_independently_of_argv0() {
     };
 
     let dir = TempDir::new();
-    let bundle = dir.0.join("Telegram Lite.app/Contents/MacOS");
+    let bundle = dir.0.join("Space Dir Bundle/Contents/MacOS");
     fs::create_dir_all(&bundle).unwrap();
-    let binary = bundle.join("Telegram Lite");
+    let binary = bundle.join("Fixture App");
     fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
     let test = "darwin_ps_resolves_long_executable_path_independently_of_argv0";
     let mut child = Command::new(&binary)
