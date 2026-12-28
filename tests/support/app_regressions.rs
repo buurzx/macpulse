@@ -285,8 +285,8 @@ fn expired_session_clears_the_overlay_and_reports_expiry_in_both_languages() {
         (Lang::En, "Deep Scan session expired"),
     ] {
         let mut harness = Harness::new(root_snapshot(5.0, 2.0));
-        let session = DeepScanSession::start_local_for_test(Duration::from_millis(10)).unwrap();
-        thread::sleep(session.remaining());
+        let session = DeepScanSession::start_local_for_test(Duration::from_millis(150)).unwrap();
+        thread::sleep(session.remaining() + Duration::from_millis(20));
         let data = parse_deep_scan_output(
             "===LSOF===\ndaemon 23 root 1u IPv4 0x123 0t0 TCP *:8080 (LISTEN)\n",
         );
