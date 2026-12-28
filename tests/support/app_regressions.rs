@@ -40,6 +40,33 @@ impl Harness {
 }
 
 #[test]
+fn screenshot_waits_for_data_or_timeout_and_two_frames_without_resending() {
+    assert!(should_request_screenshot(true, 2, 1.5, false));
+    assert!(should_request_screenshot(false, 2, 10.0, false));
+    assert!(!should_request_screenshot(false, 2, 2.5, false));
+    assert!(!should_request_screenshot(true, 1, 1.5, false));
+    assert!(!should_request_screenshot(true, 2, 1.5, true));
+}
+
+#[test]
+fn footer_hint_is_only_shown_without_a_selection_or_toast() {
+    let mut app = Harness::new(root_snapshot(0.0, 0.0)).app;
+    for lang in [Lang::Ru, Lang::En] {
+        let hint = labels(lang).footer_hint;
+        app.selected_id = None;
+        app.toast.0.clear();
+        assert_eq!(app.footer_text(hint), hint);
+        app.selected_id = Some("pid:23".into());
+        assert_eq!(app.footer_text(hint), "");
+
+        app.toast = ("Status".into(), VerdictTone::Warn);
+        assert_eq!(app.footer_text(hint), "Status");
+        app.selected_id = None;
+        assert_eq!(app.footer_text(hint), "Status");
+    }
+}
+
+#[test]
 fn a_fresh_inventory_reclassifies_a_leftover_after_install_and_removal() {
     let mut harness = Harness::new(Snapshot::default());
     for (apps, trust) in [

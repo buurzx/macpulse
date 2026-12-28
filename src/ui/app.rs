@@ -9,6 +9,20 @@ use eframe::{egui::*, icon_data::IconDataExt};
 #[rustfmt::skip]
 use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
 
+const SCREENSHOT_TIMEOUT_SECS: f64 = 10.0;
+const SCREENSHOT_SETTLE_FRAMES: u8 = 2;
+
+fn should_request_screenshot(
+    has_snapshot: bool,
+    settle_frames: u8,
+    elapsed_secs: f64,
+    already_requested: bool,
+) -> bool {
+    !already_requested
+        && settle_frames >= SCREENSHOT_SETTLE_FRAMES
+        && (has_snapshot || elapsed_secs >= SCREENSHOT_TIMEOUT_SECS)
+}
+
 pub fn step_selection(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
     step_index(ids.iter().map(String::as_str), current, delta).map(|i| ids[i].clone())
 }
@@ -77,6 +91,8 @@ pub struct MacPulseApp {
     pub pending_confirm: Option<PendingConfirm>,
     pub toast: (String, VerdictTone),
     pub screenshot: Option<PathBuf>,
+    screenshot_settle_frames: u8,
+    screenshot_requested: bool,
     background: Option<Background>,
     base_snapshot: Option<Snapshot>, applied_theme: Option<ThemeId>,
 }
@@ -97,6 +113,7 @@ impl MacPulseApp {
             show_apple_system: false, paused: false, deep_scan: false, deep_scan_busy: false, deep_scan_data: None,
             sort_col: SortColumn::Traffic, sort_dir: SortDir::Desc, selected_id: None, note_draft: String::new(),
             pending_confirm: None, toast: (String::new(), VerdictTone::Info), background: None, screenshot: None,
+            screenshot_settle_frames: 0, screenshot_requested: false,
             base_snapshot: None, applied_theme: None,
         };
         app.audit(); app
@@ -112,6 +129,26 @@ impl MacPulseApp {
     fn tr<'a>(&self, ru: &'a str, en: &'a str) -> &'a str { if self.state.lang == Lang::Ru { ru } else { en } }
     fn error(&mut self, ru: &str, en: &str, detail: &str) { self.toast = (format!("{}: {detail}", self.tr(ru, en)), VerdictTone::Danger); }
     fn status(&mut self, ru: &str, en: &str) { self.toast = (self.tr(ru, en).into(), VerdictTone::Info); }
+    fn footer_text(&self, hint: &'static str) -> &str {
+        if !self.toast.0.is_empty() { &self.toast.0 }
+        else if self.selected_id.is_none() { hint }
+        else { "" }
+    }
+    fn schedule_screenshot(&mut self, ctx: &Context) {
+        if self.screenshot.is_none() || self.screenshot_requested || ctx.current_pass_index() != 0 { return; }
+        let has_snapshot = self.background.as_ref().is_some_and(|bg| bg.last_tick.is_some());
+        let elapsed_secs = ctx.input(|i| i.time);
+        if should_request_screenshot(has_snapshot, self.screenshot_settle_frames, elapsed_secs, self.screenshot_requested) {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+            ctx.request_repaint();
+        } else if has_snapshot || elapsed_secs >= SCREENSHOT_TIMEOUT_SECS {
+            self.screenshot_settle_frames += 1;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(SCREENSHOT_TIMEOUT_SECS - elapsed_secs));
+        }
+    }
     fn refresh(&self) { if let Some(bg) = &self.background { let _ = bg.refresh.try_send(()); } }
     fn entry(&self) -> Option<&AuditEntry> { let id = self.selected_id.as_deref()?; self.snapshot.entries.iter().find(|e| e.id == id) }
     fn trust_keys(entry: &AuditEntry) -> impl Iterator<Item = &str> { std::iter::once(entry.id.as_str()).chain(entry.autostart.iter().map(|item| item.label.as_str())) }
@@ -239,17 +276,15 @@ mod regressions;
 impl eframe::App for MacPulseApp {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.drain();
-        if let Some(path) = &self.screenshot {
-            if let Some(image) = ctx.input(|i| i.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(Arc::clone(image)) } else { None })) {
-                let png = IconData { width: image.width() as u32, height: image.height() as u32, rgba: image.pixels.iter().flat_map(|c| c.to_array()).collect() };
-                if let Err(err) = png.to_png_bytes().and_then(|bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())) {
-                    eprintln!("{}: {err}", path.display()); std::process::exit(1);
-                }
-                self.screenshot = None;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else if self.background.as_ref().is_some_and(|bg| bg.last_tick.is_some()) || ctx.input(|i| i.time >= 2.0) {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default())); ctx.request_repaint();
-            } else { ctx.request_repaint_after(Duration::from_secs(2)); }
+        if let Some(path) = &self.screenshot
+            && let Some(image) = ctx.input(|i| i.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(Arc::clone(image)) } else { None }))
+        {
+            let png = IconData { width: image.width() as u32, height: image.height() as u32, rgba: image.pixels.iter().flat_map(|c| c.to_array()).collect() };
+            if let Err(err) = png.to_png_bytes().and_then(|bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())) {
+                eprintln!("{}: {err}", path.display()); std::process::exit(1);
+            }
+            self.screenshot = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         let (delta, theme) = (self.hotkeys(ctx), self.state.theme);
         if self.applied_theme != Some(theme) { apply_theme(ctx, theme); self.applied_theme = Some(theme); }
@@ -266,7 +301,7 @@ impl eframe::App for MacPulseApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let color = match self.toast.1 { VerdictTone::Info => p.green, VerdictTone::Warn => p.amber, VerdictTone::Danger => p.red };
-                    let text = if self.toast.0.is_empty() { l.footer_hint } else { &self.toast.0 };
+                    let text = self.footer_text(l.footer_hint);
                     ui.add(Label::new(RichText::new(text).size(10.0).color(color)).truncate()).on_hover_text(text);
                 });
             });
@@ -295,7 +330,10 @@ impl eframe::App for MacPulseApp {
                     let next = step_index(entries.iter().map(|e| e.id.as_str()), self.selected_id.as_deref(), delta).map(|i| entries[i].id.as_str());
                     render_process_table(ui, &p, lang, &entries, next, self.deep_scan, self.sort_col, self.sort_dir, hidden, delta != 0)
                 }).inner;
-                self.select(outcome.selected_id);
+                if self.selected_id != outcome.selected_id {
+                    self.select(outcome.selected_id);
+                    ctx.request_repaint();
+                }
                 (self.sort_col, self.sort_dir) = (outcome.sort_col, outcome.sort_dir);
                 self.show_apple_system |= outcome.reveal_apple_clicked;
                 let entry = self.selected_id.as_deref().and_then(|id| self.snapshot.entries.iter().find(|e| e.id == id));
@@ -310,5 +348,6 @@ impl eframe::App for MacPulseApp {
                 if let Some(event) = event { self.apply_inspector_event(event); }
             });
         });
+        self.schedule_screenshot(ctx);
     }
 }

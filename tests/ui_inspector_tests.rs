@@ -309,6 +309,38 @@ fn retina_root_inspector_dispatches_actions_and_scopes_confirmation() {
                 .collect::<Vec<_>>(),
         );
         assert!(painted_center(&locked, "[::]:4711").is_none());
+        let modern = AuditEntry {
+            autostart: vec![startup(AutostartKind::LoginItem, None, "service")],
+            ..entry.clone()
+        };
+        let (login_items, _) = frame(Some(&modern), false, None, vec![]);
+        for (output, autostart_label) in [
+            (&locked, format!("− {}", l.remove_autostart)),
+            (&login_items, format!("↗ {}", l.login_items)),
+        ] {
+            for shape in &output.shapes {
+                if let Shape::Text(text) = &shape.shape {
+                    assert!(!text.galley.text().contains(['🔒', '⏹', '🗑', '📂', '⚙']));
+                }
+            }
+            for label in [
+                format!("◆ {}", l.locked_root),
+                format!("× {}", l.stop),
+                autostart_label,
+                format!("✓ {}", l.untrust),
+                format!("↗ {}", l.finder),
+            ] {
+                assert!(
+                    output.shapes.iter().any(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => s
+                            .clip_rect
+                            .contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
+                        _ => false,
+                    }),
+                    "missing or clipped label: {label}"
+                );
+            }
+        }
         let stopped = AuditEntry {
             pid: None,
             ..entry.clone()
@@ -354,7 +386,7 @@ fn retina_root_inspector_dispatches_actions_and_scopes_confirmation() {
             Some(SaveNote("Keep this service".into()))
         );
         assert_eq!(
-            click(&entry, true, None, &format!("⏹ {}", l.stop)),
+            click(&entry, true, None, &format!("× {}", l.stop)),
             Some(RequestConfirm(ActionKind::StopProcess))
         );
         assert_eq!(
@@ -368,7 +400,7 @@ fn retina_root_inspector_dispatches_actions_and_scopes_confirmation() {
         let mut apple = entry.clone();
         apple.is_apple_system = true;
         assert_eq!(click(&apple, true, Some(&matching_plan), l.execute), None);
-        assert_eq!(click(&apple, true, None, &format!("⏹ {}", l.stop)), None);
+        assert_eq!(click(&apple, true, None, &format!("× {}", l.stop)), None);
         let (drawer, _) = frame(Some(&entry), true, Some(&matching_plan), vec![]);
         assert!(painted_center(&drawer, "$ sudo kill -TERM 35").is_some());
     }

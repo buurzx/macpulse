@@ -54,6 +54,10 @@ pub fn trust_key(entry: &AuditEntry) -> String {
         .unwrap_or(&entry.id).clone()
 }
 
+const ACTION_SEPARATOR_HEIGHT: f32 = 6.0;
+const ACTION_ROW_HEIGHT: f32 = 25.0;
+const ACTION_ROW_GAP: f32 = 6.0;
+
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
 pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&AuditEntry>, verdict: Option<&Verdict>, history: &TelemetryHistory, deep_scan: bool, is_trusted: bool, note_draft: &mut String, pending_confirm: Option<&PendingConfirm>) -> Option<InspectorEvent> {
@@ -72,7 +76,7 @@ pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&Aud
         };
         let locked = e.user == "root" && !deep_scan;
         let availability = action_availability(e);
-        ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt("inspector-scroll").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
             let mut event = None;
             ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
             let bottom = ui.next_widget_position().y + height;
@@ -92,7 +96,9 @@ pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&Aud
             if let Some(pending) = pending_confirm.filter(|pending| pending.entry_id == e.id) {
                 event = confirmation(ui, p, l, &pending.plan, availability).or(event);
             }
-            let slack = bottom - ui.next_widget_position().y - 74.0;
+            let action_height = ACTION_SEPARATOR_HEIGHT + ui.spacing().item_spacing.y
+                + 2.0 * ACTION_ROW_HEIGHT + ACTION_ROW_GAP;
+            let slack = bottom - ui.next_widget_position().y - action_height;
             if slack > 0.0 { ui.add_space(slack); }
             actions(ui, p, l, availability, is_trusted).or(event)
         }).inner
@@ -160,7 +166,7 @@ fn root_notice(ui: &mut Ui, p: &Palette, l: Labels) -> bool {
         right_row(ui, 20.0, |ui| {
             let clicked = ui.add(styled_button(l.enable_deep_scan, p.purple, p.purple)).clicked();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(text(format!("🔒 {}", l.locked_root), 10.5, p.purple));
+                ui.label(text(format!("◆ {}", l.locked_root), 10.5, p.purple));
             });
             clicked
         }).inner
@@ -294,22 +300,22 @@ fn confirmation(ui: &mut Ui, p: &Palette, l: Labels, plan: &PlannedAction, a: Ac
 fn actions(ui: &mut Ui, p: &Palette, l: Labels, a: ActionAvailability, trusted: bool) -> Option<InspectorEvent> {
     use InspectorEvent::*;
     let autostart = if a.use_login_items_button {
-        ("⚙", l.login_items, p.amber, p.amber, true, OpenLoginItems)
+        ("↗", l.login_items, p.amber, p.amber, true, OpenLoginItems)
     } else {
-        ("🗑", l.remove_autostart, p.amber, p.amber, a.can_remove_autostart, RequestConfirm(ActionKind::RemoveAutostart))
+        ("−", l.remove_autostart, p.amber, p.amber, a.can_remove_autostart, RequestConfirm(ActionKind::RemoveAutostart))
     };
     let mut event = None;
-    ui.separator();
-    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+    ui.add(Separator::default().spacing(ACTION_SEPARATOR_HEIGHT));
+    ui.spacing_mut().item_spacing = vec2(6.0, ACTION_ROW_GAP);
     for row in [
-        [("⏹", l.stop, p.red, p.red, a.can_stop, RequestConfirm(ActionKind::StopProcess)), autostart],
+        [("×", l.stop, p.red, p.red, a.can_stop, RequestConfirm(ActionKind::StopProcess)), autostart],
         [("✓", if trusted { l.untrust } else { l.trust }, p.green, p.green, true, ToggleTrust),
-         ("📂", l.finder, p.text, p.border_hi, a.can_reveal, RevealInFinder)],
+         ("↗", l.finder, p.text, p.border_hi, a.can_reveal, RevealInFinder)],
     ] {
         ui.horizontal(|ui| {
             let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(0.0);
             for (icon, label, color, accent, enabled, action) in row {
-                let button = styled_button(format!("{icon} {label}"), color, accent).wrap().min_size(vec2(width, 25.0));
+                let button = styled_button(format!("{icon} {label}"), color, accent).wrap().min_size(vec2(width, ACTION_ROW_HEIGHT));
                 if ui.add_enabled(enabled, button).clicked() { event = Some(action); }
             }
         });

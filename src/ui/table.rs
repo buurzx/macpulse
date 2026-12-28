@@ -306,7 +306,7 @@ fn draw_row(paint: &Painter, p: &Palette, row: Rect, e: &AuditEntry, lang: Lang,
     }
     let iface = e.interfaces.first().map_or("—", String::as_str);
     let (net, color, fill, border) = if locked {
-        (format!("🔒 root · {iface}"), p.purple, tint(p.purple, 26), Stroke::new(1.0, tint(p.purple, 103)))
+        (format!("root · {iface}"), p.purple, tint(p.purple, 26), Stroke::new(1.0, tint(p.purple, 103)))
     } else if let Some(port) = e.ports.iter().find(|port| port.external).or_else(|| e.ports.first()) {
         let color = if port.external { p.amber } else { p.dim };
         (format!("{}:{}", port.addr, port.port), color, tint(color, if port.external { 41 } else { 12 }), Stroke::new(1.0, tint(color, 102)))
@@ -321,7 +321,7 @@ fn draw_row(paint: &Painter, p: &Palette, row: Rect, e: &AuditEntry, lang: Lang,
             paint.with_clip_rect(network).extend(Shape::dashed_line(&outline, border, 3.0, 2.0));
         }
     }
-    let rate = if locked { "🔒".into() } else { fmt_compact_rate(e.rx_kbps, e.tx_kbps) };
+    let rate = if locked { "root".into() } else { fmt_compact_rate(e.rx_kbps, e.tx_kbps) };
     text(paint, traffic, rate, 11.0, fade(if locked { p.purple } else if e.rx_kbps > 200.0 { p.cyan } else { p.text }), true);
     text(paint, cpu, if running { format!("{:.1}%", positive(e.cpu_percent)) } else { "—".into() }, 11.0,
         if !running { p.dim } else if e.cpu_percent > 5.0 { p.amber } else { p.green }, true);

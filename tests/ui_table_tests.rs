@@ -288,6 +288,45 @@ fn painted_center(output: &egui::FullOutput, text: &str) -> Pos2 {
 }
 
 #[test]
+fn locked_root_row_uses_text_for_network_and_traffic() {
+    let ctx = egui::Context::default();
+    let p = Palette::for_theme(ThemeId::Tokyo);
+    let root = AuditEntry {
+        user: "root".into(),
+        interfaces: vec!["en0".into()],
+        ..entry("Service", TrustStatus::Root)
+    };
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680.0, 480.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_process_table(
+                    ui,
+                    &p,
+                    Lang::En,
+                    &[&root],
+                    None,
+                    false,
+                    SortColumn::Traffic,
+                    SortDir::Desc,
+                    0,
+                    false,
+                );
+            });
+        },
+    );
+    assert!(painted_center(&output, "root · en0").x < painted_center(&output, "root").x);
+    for shape in &output.shapes {
+        if let Shape::Text(text) = &shape.shape {
+            assert!(!text.galley.text().contains(['🔒', '⏹', '🗑', '📂', '⚙']));
+        }
+    }
+}
+
+#[test]
 fn retina_filter_bar_and_table_dispatch_interactions() {
     for lang in [Lang::En, Lang::Ru] {
         let ctx = egui::Context::default();
