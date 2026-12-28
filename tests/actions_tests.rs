@@ -2,18 +2,22 @@ use macpulse::{
     actions::{
         ActionKind::{OpenLoginItems, RemoveAutostart, RevealInFinder, StopProcess},
         DeepScanData, apply_deep_scan, escape_applescript_string, escape_posix_single,
-        parse_deep_scan_output, plan_action,
+        execute_action_with_session, parse_deep_scan_output, plan_action,
     },
     audit::store::{AppState, load_state, save_state},
     collect::proc_net::NetTracker,
     model::{
         AuditEntry, AutostartItem, AutostartKind, Lang, ListeningPort, Snapshot, SourceTag, ThemeId,
     },
+    session::{DEFAULT_TTL, DeepScanSession},
 };
 use std::{
     fs,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::Command,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct TempDir(PathBuf);
@@ -84,6 +88,32 @@ fn stop_plans_user_and_root_signals() {
         assert_eq!(plan.requires_admin, admin);
         assert_eq!(plan.display_cmd, cmd);
     }
+}
+
+#[test]
+fn admin_stop_process_uses_session_and_sends_sigterm() {
+    let mut session = DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap();
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let entry = AuditEntry {
+        user: "root".into(),
+        pid: Some(child.id()),
+        ..Default::default()
+    };
+    let plan = plan_action(&entry, StopProcess, Path::new("/quarantine")).unwrap();
+    assert!(plan.requires_admin);
+
+    let result = execute_action_with_session(&plan, &mut session);
+    let status = (0..100).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        child.try_wait().unwrap()
+    });
+    if status.is_none() {
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+
+    assert_eq!(result.unwrap(), "");
+    assert_eq!(status.and_then(|status| status.signal()), Some(15));
 }
 
 #[test]
@@ -214,6 +244,14 @@ fn quarantine_refuses_protected_sources_and_a_modified_preview() {
     plan.display_cmd = "exit 0".into();
     assert!(
         execute_action(&plan)
+            .unwrap_err()
+            .contains("preview changed")
+    );
+
+    let mut session = DeepScanSession::start_local_for_test(DEFAULT_TTL).unwrap();
+    assert!(plan.requires_admin);
+    assert!(
+        execute_action_with_session(&plan, &mut session)
             .unwrap_err()
             .contains("preview changed")
     );

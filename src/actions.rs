@@ -228,6 +228,41 @@ pub fn execute_action(plan: &PlannedAction) -> Result<String, String> {
     }
 }
 
+/// The UI must confirm destructive actions before calling this function.
+pub fn execute_action_with_session(
+    plan: &PlannedAction,
+    session: &mut crate::session::DeepScanSession,
+) -> Result<String, String> {
+    if !plan.requires_admin {
+        return execute_action(plan);
+    }
+    match plan.kind {
+        ActionKind::StopProcess => {
+            let pid = valid_pid(plan.pid)?;
+            session.kill_pid(pid).map(|()| String::new())
+        }
+        ActionKind::RemoveAutostart => {
+            if quarantine_script(plan)? != plan.display_cmd {
+                return Err(
+                    "The quarantine preview changed / Предварительная команда карантина изменилась"
+                        .into(),
+                );
+            }
+            let source = plan.target_path.as_deref().ok_or(NO_PATH)?;
+            let dest = plan.quarantine_dest.as_deref().ok_or(NO_PATH)?;
+            let label = plan.plist_label.as_deref().ok_or(NO_AUTOSTART)?;
+            let dir = quarantine_dir(dest);
+            let domain = if source.starts_with("/Library/LaunchDaemons/") {
+                "system"
+            } else {
+                "gui"
+            };
+            session.quarantine_plist(source, dir, label, domain)
+        }
+        _ => execute_action(plan),
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DeepScanData {
     pub ports_by_pid: HashMap<u32, Vec<ListeningPort>>,
@@ -464,4 +499,10 @@ scan NETTOP 3 /usr/bin/nettop -P -L 1 -J bytes_in,bytes_out
 
 pub fn run_deep_scan() -> Result<DeepScanData, String> {
     elevated(DEEP_SCAN_SCRIPT).map(|stdout| parse_deep_scan_output(&stdout))
+}
+
+pub fn run_deep_scan_session(
+    session: &mut crate::session::DeepScanSession,
+) -> Result<DeepScanData, String> {
+    session.scan().map(|stdout| parse_deep_scan_output(&stdout))
 }
