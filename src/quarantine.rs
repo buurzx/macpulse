@@ -2,7 +2,7 @@ use crate::actions::escape_posix_single;
 use std::path::{Component, Path};
 
 const DRIVER: &str = include_str!("quarantine_driver.rb");
-const WORKER: &str = include_str!("quarantine_worker.rb");
+pub(crate) const WORKER: &str = include_str!("quarantine_worker.rb");
 const INVALID: &str =
     "Invalid or protected launchd plist / Недопустимый или защищённый plist launchd";
 
