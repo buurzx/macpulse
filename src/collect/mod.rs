@@ -7,6 +7,8 @@ use crate::model::{
 use launchd::LaunchStatus;
 use proc_net::{NetTracker, Rates, apple_system, basename};
 use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::path::Path;
 use std::time::Instant;
 
 #[derive(Default)]
@@ -29,7 +31,9 @@ impl Collector {
         let ps = proc_net::processes();
         let sockets = proc_net::listening_ports();
         let interfaces = proc_net::interfaces();
-        let mut snapshot = merge_snapshot(ps, sockets, interfaces, items, &status, &rates);
+        let tunnels = proc_net::wireguard_tunnels(Path::new("/var/run/wireguard"));
+        let mut snapshot =
+            merge_snapshot_with_tunnels(ps, sockets, interfaces, items, &status, &rates, &tunnels);
         let signable = |row: &&mut AuditEntry| row.binary.starts_with('/');
         for entry in snapshot.entries.iter_mut().filter(signable) {
             let binary = &entry.binary;
@@ -65,11 +69,23 @@ fn identity(item: &AutostartItem) -> (Kind, &str, &Option<std::path::PathBuf>, &
 }
 pub fn merge_snapshot(
     processes: Vec<AuditEntry>,
+    ports: HashMap<u32, Vec<ListeningPort>>,
+    interfaces: Vec<InterfaceBadge>,
+    items: Vec<AutostartItem>,
+    status: &HashMap<String, LaunchStatus>,
+    rates: &Rates,
+) -> Snapshot {
+    merge_snapshot_with_tunnels(processes, ports, interfaces, items, status, rates, &[])
+}
+
+pub fn merge_snapshot_with_tunnels(
+    processes: Vec<AuditEntry>,
     mut ports: HashMap<u32, Vec<ListeningPort>>,
     interfaces: Vec<InterfaceBadge>,
     mut items: Vec<AutostartItem>,
     status: &HashMap<String, LaunchStatus>,
     rates: &Rates,
+    tunnels: &[String],
 ) -> Snapshot {
     let mut running = BTreeMap::new();
     for row in processes {
@@ -125,7 +141,7 @@ pub fn merge_snapshot(
             row.ports = ports.remove(&pid).unwrap_or_default();
             (row.rx_kbps, row.tx_kbps) = rates.get(&pid).copied().unwrap_or_default();
         }
-        classify(row, &interfaces);
+        classify(row, &interfaces, tunnels);
         if row.is_apple_system {
             telemetry.hidden_apple_count += 1;
         } else {
@@ -137,7 +153,7 @@ pub fn merge_snapshot(
     telemetry.interfaces = interfaces;
     Snapshot { entries, telemetry }
 }
-fn classify(row: &mut AuditEntry, interfaces: &[InterfaceBadge]) {
+fn classify(row: &mut AuditEntry, interfaces: &[InterfaceBadge], tunnels: &[String]) {
     let label = row.autostart.first().map_or("", |item| item.label.as_str());
     let candidates = [basename(&row.binary), label];
     let name = candidates.into_iter().find(|s| !s.is_empty());
@@ -164,26 +180,64 @@ fn classify(row: &mut AuditEntry, interfaces: &[InterfaceBadge]) {
         _ => TrustStatus::New,
     };
     if row.pid.is_some() {
-        let separate = |c: char| c.is_whitespace() || matches!(c, '=' | '\'' | '"');
-        let launch_args = row.autostart.iter().flat_map(|item| &item.arguments);
-        let args = row.args.split(separate);
-        let args = args.chain(launch_args.map(String::as_str));
-        for badge in interfaces {
-            let tunnel = badge.name.starts_with("utun");
-            if tunnel && args.clone().any(|arg| arg == badge.name) {
-                row.interfaces.push(badge.name.clone());
-            }
-        }
+        attribute_interfaces(row, interfaces, tunnels);
     }
     let cron = row.autostart.iter().any(|item| item.kind == Kind::Cron);
     let tags = [
         (app, SourceTag::App),
         (daemon, SourceTag::Daemon),
-        (!row.interfaces.is_empty(), SourceTag::Tun),
+        (
+            row.interfaces.iter().any(|name| name.starts_with("utun")),
+            SourceTag::Tun,
+        ),
         (!row.ports.is_empty(), SourceTag::Port),
         (row.is_apple_system, SourceTag::Apple),
         (cron, SourceTag::Cron),
     ];
     let included = |(include, tag): (bool, _)| include.then_some(tag);
     row.sources.extend(tags.into_iter().filter_map(included));
+}
+
+fn attribute_interfaces(row: &mut AuditEntry, interfaces: &[InterfaceBadge], tunnels: &[String]) {
+    let separate = |c: char| c.is_whitespace() || matches!(c, '=' | '\'' | '"');
+    let args = row.args.split(separate);
+    let launch_args = row.autostart.iter().flat_map(|item| &item.arguments);
+    let all_args = args.clone().chain(launch_args.map(String::as_str));
+    let wireguard = row.name == "wireguard-go" || basename(&row.binary) == "wireguard-go";
+    let lan_activity =
+        row.rx_kbps > 0.0 || row.tx_kbps > 0.0 || row.ports.iter().any(|port| port.external);
+
+    for badge in interfaces {
+        let name = &badge.name;
+        let tunnel = name.starts_with("utun");
+        if !(tunnel || name.starts_with("en")) || row.interfaces.contains(name) {
+            continue;
+        }
+        let bound = row.ports.iter().any(|port| {
+            let host = port.addr.trim_matches(['[', ']']);
+            badge.addresses.iter().any(|address| address == host)
+        });
+        let attributed = bound
+            || if tunnel {
+                all_args.clone().any(|arg| arg == name)
+                    || wireguard
+                        && tunnels.contains(name)
+                        && !args.clone().any(|arg| {
+                            arg != name
+                                && arg.strip_prefix("utun").is_some_and(|suffix| {
+                                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                                })
+                        })
+            } else {
+                lan_activity
+                    && badge.addresses.iter().any(|address| {
+                        address
+                            .parse::<Ipv4Addr>()
+                            .is_ok_and(|ip| !ip.is_loopback() && !ip.is_link_local())
+                    })
+            };
+        if attributed {
+            row.interfaces.push(name.clone());
+        }
+    }
 }

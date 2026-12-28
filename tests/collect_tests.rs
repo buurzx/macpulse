@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fs, path::Path};
 
 use macpulse::{
-    collect::{launchd::*, merge_snapshot, proc_net::*},
+    collect::{launchd::*, merge_snapshot, merge_snapshot_with_tunnels, proc_net::*},
     model::{AutostartKind, EntryKind, Snapshot, SourceTag, TrustStatus},
 };
 
@@ -179,7 +179,7 @@ fn merge_preserves_autostarts_and_counts_each_process_once() {
     assert_eq!(running.user, "root");
     assert_eq!(running.autostart.len(), 1);
     assert_eq!(running.autostart[0].last_exit_code, Some(0));
-    assert_eq!(running.interfaces, ["utun6"]);
+    assert_eq!(running.interfaces, ["en0", "utun6"]);
     assert!(running.sources.contains(&SourceTag::Tun));
     let stopped = snapshot
         .entries
@@ -228,6 +228,97 @@ fn merge_preserves_autostarts_and_counts_each_process_once() {
     let decoded: Snapshot =
         serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
     assert_eq!(decoded.telemetry.interfaces, t.interfaces);
+}
+
+#[test]
+fn wireguard_socket_attributes_dynamic_tunnel_but_not_an_explicit_other_tunnel() {
+    let dir = TempDir::new();
+    assert!(wireguard_tunnels(&dir.0.join("missing")).is_empty());
+    for name in ["utun6.sock", "utun.sock", "en0.sock", "utun4.sock.old"] {
+        fs::write(dir.0.join(name), b"").unwrap();
+    }
+    let tunnels = wireguard_tunnels(&dir.0);
+    assert_eq!(tunnels, ["utun6"]);
+    assert!(wireguard_tunnels(&dir.0.join("utun6.sock")).is_empty());
+    let ps = parse_ps(
+        b"44 1 root 0.1 100 /opt/bin/wireguard-go wireguard-go utun\n\
+          45 1 root 0.1 100 /opt/bin/wireguard-go wireguard-go utun4\n\
+          46 1 root 0.1 100 /opt/bin/other other utun",
+    );
+    let stopped = parse_plist(
+        WIREGUARD,
+        Path::new("wg.plist"),
+        AutostartKind::LaunchDaemon,
+    )
+    .unwrap();
+    let status = parse_launchctl(b"- 0 org.wireguard.tunnel");
+    let snapshot = merge_snapshot_with_tunnels(
+        ps,
+        HashMap::new(),
+        parse_ifconfig(IFCONFIG),
+        vec![stopped],
+        &status,
+        &Rates::new(),
+        &tunnels,
+    );
+
+    let [dynamic, explicit, other, stopped] = snapshot.entries.as_slice() else {
+        panic!("expected three running processes and one stopped daemon");
+    };
+    assert_eq!(dynamic.interfaces, ["utun6"]);
+    assert!(dynamic.sources.contains(&SourceTag::Tun));
+    assert!(explicit.interfaces.is_empty());
+    assert!(other.interfaces.is_empty());
+    assert_eq!(stopped.trust, TrustStatus::Stopped);
+    assert!(stopped.interfaces.is_empty());
+    assert!(!stopped.sources.contains(&SourceTag::Tun));
+
+    fs::write(dir.0.join("utun2.sock"), b"").unwrap();
+    assert_eq!(wireguard_tunnels(&dir.0), ["utun2", "utun6"]);
+}
+
+#[test]
+fn lan_attribution_requires_activity_or_a_direct_bind() {
+    let ps = parse_ps(
+        b"40 1 user 0.1 100 /opt/bin/listener\n\
+          41 1 user 0.1 100 /opt/bin/receiver\n\
+          42 1 user 0.1 100 /opt/bin/database\n\
+          43 1 user 0.1 100 /opt/bin/ip6\n\
+          44 1 user 0.1 100 /opt/bin/tunnel",
+    );
+    let interfaces = parse_ifconfig(
+        b"en0: flags=1<UP>\n\tinet 192.168.1.42\n\
+          en1: flags=1<UP>\n\tinet 169.254.1.2\n\tinet6 fd00::42\n\
+          en2: flags=1<UP>\n\tinet 127.0.0.1\n\
+          utun6: flags=1<UP>\n\tinet6 fd01::42\n\
+          utun6: flags=1<UP>\n\tinet6 fd01::42",
+    );
+    let ports = parse_lsof(
+        b"listener 40 user 3u IPv4 0x1 0t0 TCP *:8080 (LISTEN)\n\
+          database 42 user 3u IPv4 0x1 0t0 TCP 127.0.0.1:5432 (LISTEN)\n\
+          ip6 43 user 3u IPv6 0x1 0t0 TCP [fd00::42]:443 (LISTEN)\n\
+          tunnel 44 user 3u IPv6 0x1 0t0 TCP [fd01::42]:443 (LISTEN)",
+    );
+    let snapshot = merge_snapshot(
+        ps,
+        ports,
+        interfaces,
+        vec![],
+        &HashMap::new(),
+        &Rates::from([(41, (12.0, 0.0))]),
+    );
+
+    let [listener, receiver, database, ip6, tunnel] = snapshot.entries.as_slice() else {
+        panic!("expected five running processes");
+    };
+    for row in [listener, receiver] {
+        assert_eq!(row.interfaces, ["en0"]);
+        assert!(!row.sources.contains(&SourceTag::Tun));
+    }
+    assert_eq!(database.interfaces, ["en2"]);
+    assert_eq!(ip6.interfaces, ["en0", "en1"]);
+    assert_eq!(tunnel.interfaces, ["en0", "utun6"]);
+    assert!(tunnel.sources.contains(&SourceTag::Tun));
 }
 
 #[test]

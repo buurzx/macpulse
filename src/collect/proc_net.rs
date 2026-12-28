@@ -1,4 +1,5 @@
 use crate::model::{AuditEntry, InterfaceBadge, ListeningPort};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, net::IpAddr, thread};
@@ -253,4 +254,24 @@ pub fn parse_ifconfig(bytes: &[u8]) -> Vec<InterfaceBadge> {
 }
 pub fn interfaces() -> Vec<InterfaceBadge> {
     read_command("ifconfig", &[], parse_ifconfig)
+}
+
+pub fn wireguard_tunnels(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut tunnels = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let filename = entry.file_name();
+        if let Some(name) = filename.to_str().and_then(|s| s.strip_suffix(".sock"))
+            && name
+                .strip_prefix("utun")
+                .is_some_and(|suffix| !suffix.is_empty())
+        {
+            tunnels.push(name.to_owned());
+        }
+    }
+    tunnels.sort_unstable();
+    tunnels.dedup();
+    tunnels
 }
