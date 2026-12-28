@@ -117,6 +117,13 @@ fn autostart_plans_quarantine_for_classic_jobs_and_settings_for_modern_items() {
         } else {
             "gui"
         };
+        let sudo = if admin { "sudo " } else { "" };
+        assert_eq!(
+            plan.preview_summary(),
+            format!(
+                "{sudo}launchctl bootout {domain}/local.test\n{sudo}mv '{dir}/local test'\\''$(id).plist' '/Users/alice/.macpulse-quarantine'"
+            )
+        );
         let mode = if admin { "admin" } else { "user" };
         assert!(
             plan.display_cmd
@@ -145,6 +152,40 @@ fn autostart_plans_quarantine_for_classic_jobs_and_settings_for_modern_items() {
         assert_eq!(
             plan.display_cmd,
             "open x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        );
+    }
+}
+
+#[test]
+fn quarantine_preview_summarizes_the_daemon_without_exposing_the_driver() {
+    let entry = AuditEntry {
+        autostart: vec![AutostartItem {
+            kind: AutostartKind::LaunchDaemon,
+            label: "org.openvpn.helper".into(),
+            plist_path: Some("/Library/LaunchDaemons/org.openvpn.helper.plist".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let plan = plan_action(
+        &entry,
+        RemoveAutostart,
+        Path::new("/Users/alice/.quarantine"),
+    )
+    .unwrap();
+    let preview = plan.preview_summary();
+    assert!(preview.contains("sudo launchctl bootout system/org.openvpn.helper"));
+    assert!(preview.contains("mv '/Library/LaunchDaemons/org.openvpn.helper.plist'"));
+    assert!(preview.lines().count() <= 2);
+    for marker in [
+        "fiddle/import",
+        "APPLESCRIPT",
+        "MACPULSE_DRIVER",
+        "QuarantineDirectory",
+    ] {
+        assert!(
+            !preview.contains(marker),
+            "unexpected driver marker: {marker}"
         );
     }
 }

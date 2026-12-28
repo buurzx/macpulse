@@ -1,4 +1,8 @@
-use super::{i18n::*, telemetry::TelemetryHistory, theme::*};
+use super::{
+    i18n::*,
+    telemetry::{TelemetryHistory, pill_button},
+    theme::*,
+};
 use crate::{
     actions::{ActionKind, PlannedAction},
     audit::{Verdict, VerdictTone},
@@ -76,7 +80,20 @@ pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&Aud
         };
         let locked = e.user == "root" && !deep_scan;
         let availability = action_availability(e);
-        ScrollArea::vertical().id_salt("inspector-scroll").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        let pending = pending_confirm.filter(|pending| pending.entry_id == e.id);
+        let confirm_state = ui.id().with("visible-confirmation");
+        let confirm_key = pending.map(|pending| (confirm_state.with(&e.id), pending.plan.kind));
+        let opened = ui.data_mut(|data| {
+            let previous = data.get_temp::<(Id, ActionKind)>(confirm_state);
+            if previous != confirm_key {
+                match confirm_key {
+                    Some(key) => data.insert_temp(confirm_state, key),
+                    None => data.remove::<(Id, ActionKind)>(confirm_state),
+                }
+            }
+            previous != confirm_key
+        });
+        ScrollArea::vertical().id_salt("inspector-scroll").max_height(height).auto_shrink([false, false]).animated(false).show(ui, |ui| {
             let mut event = None;
             ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
             let bottom = ui.next_widget_position().y + height;
@@ -93,8 +110,13 @@ pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&Aud
                     ui.add(TextEdit::singleline(note_draft).hint_text(l.user_note).desired_width(ui.available_width()));
                 });
             }
-            if let Some(pending) = pending_confirm.filter(|pending| pending.entry_id == e.id) {
-                event = confirmation(ui, p, l, &pending.plan, availability).or(event);
+            if let Some(pending) = pending {
+                let card = confirmation(ui, p, l, &pending.plan, availability);
+                if opened && !ui.clip_rect().contains_rect(card.response.rect) {
+                    card.response.scroll_to_me(Some(Align::BOTTOM));
+                    ui.ctx().request_discard("show inspector confirmation");
+                }
+                event = card.inner.or(event);
             }
             let action_height = ACTION_SEPARATOR_HEIGHT + ui.spacing().item_spacing.y
                 + 2.0 * ACTION_ROW_HEIGHT + ACTION_ROW_GAP;
@@ -164,7 +186,7 @@ fn verdict_box(ui: &mut Ui, p: &Palette, verdict: &Verdict) {
 fn root_notice(ui: &mut Ui, p: &Palette, l: Labels) -> bool {
     let banner = card().fill(p.purple.gamma_multiply(0.08)).show(ui, |ui| {
         right_row(ui, 20.0, |ui| {
-            let clicked = ui.add(styled_button(l.enable_deep_scan, p.purple, p.purple)).clicked();
+            let clicked = styled_button(ui, p, l.enable_deep_scan, Some(p.purple), true, Vec2::ZERO).clicked();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.label(text(format!("◆ {}", l.locked_root), 10.5, p.purple));
             });
@@ -265,58 +287,81 @@ fn sparkline(ui: &mut Ui, p: &Palette, l: Labels, e: &AuditEntry, history: &Tele
     });
 }
 
-fn styled_button(label: impl Into<String>, color: Color32, accent: Color32) -> Button<'static> {
-    Button::new(text(label, 10.5, color).strong())
-        .corner_radius(5)
-        .fill(accent.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
+fn styled_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: impl Into<String>,
+    accent: Option<Color32>,
+    enabled: bool,
+    min_size: Vec2,
+) -> Response {
+    let (color, fill, hover) = match (enabled, accent) {
+        (true, Some(accent)) => (
+            accent,
+            accent.gamma_multiply(0.14),
+            accent.gamma_multiply(0.24),
+        ),
+        (true, None) => (p.text, p.panel_alt, Color32::from_white_alpha(20)),
+        (false, _) => (p.dim, p.panel_alt, p.panel_alt),
+    };
+    let button = Button::new(text(label, 10.5, color).strong())
+        .wrap()
+        .min_size(min_size);
+    pill_button(ui, button, 7, fill, hover, enabled)
 }
 
 #[rustfmt::skip]
-fn confirmation(ui: &mut Ui, p: &Palette, l: Labels, plan: &PlannedAction, a: ActionAvailability) -> Option<InspectorEvent> {
+fn confirmation(ui: &mut Ui, p: &Palette, l: Labels, plan: &PlannedAction, a: ActionAvailability) -> InnerResponse<Option<InspectorEvent>> {
     let (title, enabled) = match plan.kind {
         ActionKind::StopProcess => (l.confirm_stop, a.can_stop),
         ActionKind::RemoveAutostart => (l.confirm_remove, a.can_remove_autostart),
         ActionKind::OpenLoginItems => (l.login_items, a.use_login_items_button),
         ActionKind::RevealInFinder => (l.finder, a.can_reveal),
     };
-    card().fill(p.red.gamma_multiply(0.12)).stroke(Stroke::new(1.0, p.red)).show(ui, |ui| {
+    card().corner_radius(7).fill(p.red.gamma_multiply(0.08)).stroke(Stroke::new(1.0, p.red.gamma_multiply(0.32))).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(text(title, 10.5, p.text).strong());
         Frame::new().fill(Color32::from_black_alpha(89)).corner_radius(3).inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(text(format!("$ {}", plan.display_cmd), 9.5, p.amber));
+            ScrollArea::vertical().id_salt("confirmation-preview").max_height(56.0)
+                .min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
+                let preview = format!("$ {}", plan.preview_summary());
+                let mut job = text::LayoutJob::simple(preview, FontId::monospace(9.5), p.amber, ui.available_width());
+                job.wrap.break_anywhere = true;
+                ui.add(Label::new(job).wrap());
+            });
         });
         right_row(ui, 18.0, |ui| {
-            let execute = ui.add_enabled(enabled, styled_button(l.execute, p.red, p.red)).clicked();
-            let cancel = ui.button(l.cancel).clicked();
+            let execute = styled_button(ui, p, l.execute, Some(p.red), enabled, Vec2::ZERO).clicked();
+            let cancel = styled_button(ui, p, l.cancel, None, true, Vec2::ZERO).clicked();
             if execute { Some(InspectorEvent::ExecuteConfirm) }
             else if cancel { Some(InspectorEvent::CancelConfirm) } else { None }
         }).inner
-    }).inner
+    })
 }
 
 #[rustfmt::skip]
 fn actions(ui: &mut Ui, p: &Palette, l: Labels, a: ActionAvailability, trusted: bool) -> Option<InspectorEvent> {
     use InspectorEvent::*;
     let autostart = if a.use_login_items_button {
-        ("↗", l.login_items, p.amber, p.amber, true, OpenLoginItems)
+        ("↗", l.login_items, Some(p.amber), true, OpenLoginItems)
     } else {
-        ("−", l.remove_autostart, p.amber, p.amber, a.can_remove_autostart, RequestConfirm(ActionKind::RemoveAutostart))
+        ("−", l.remove_autostart, Some(p.amber), a.can_remove_autostart, RequestConfirm(ActionKind::RemoveAutostart))
     };
     let mut event = None;
     ui.add(Separator::default().spacing(ACTION_SEPARATOR_HEIGHT));
     ui.spacing_mut().item_spacing = vec2(6.0, ACTION_ROW_GAP);
     for row in [
-        [("×", l.stop, p.red, p.red, a.can_stop, RequestConfirm(ActionKind::StopProcess)), autostart],
-        [("✓", if trusted { l.untrust } else { l.trust }, p.green, p.green, true, ToggleTrust),
-         ("↗", l.finder, p.text, p.border_hi, a.can_reveal, RevealInFinder)],
+        [("×", l.stop, Some(p.red), a.can_stop, RequestConfirm(ActionKind::StopProcess)), autostart],
+        [("✓", if trusted { l.untrust } else { l.trust }, Some(p.green), true, ToggleTrust),
+         ("↗", l.finder, None, a.can_reveal, RevealInFinder)],
     ] {
         ui.horizontal(|ui| {
             let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(0.0);
-            for (icon, label, color, accent, enabled, action) in row {
-                let button = styled_button(format!("{icon} {label}"), color, accent).wrap().min_size(vec2(width, ACTION_ROW_HEIGHT));
-                if ui.add_enabled(enabled, button).clicked() { event = Some(action); }
+            for (icon, label, accent, enabled, action) in row {
+                let size = vec2(width, ACTION_ROW_HEIGHT);
+                if styled_button(ui, p, format!("{icon} {label}"), accent, enabled, size).clicked() {
+                    event = Some(action);
+                }
             }
         });
     }

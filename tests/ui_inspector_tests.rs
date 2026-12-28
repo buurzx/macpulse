@@ -220,6 +220,120 @@ fn long_attribution_values_wrap_within_the_inspector() {
 }
 
 #[test]
+fn quarantine_confirmation_stays_compact_wraps_and_dispatches_both_buttons() {
+    use InspectorEvent::*;
+
+    for (lang, width, repeats) in [(Lang::En, 360.0, 0), (Lang::Ru, 300.0, 14)] {
+        let l = labels(lang);
+        let ctx = egui::Context::default();
+        let theme = ThemeId::Tokyo;
+        let p = Palette::for_theme(theme);
+        apply_theme(&ctx, theme);
+        install_fonts(&ctx);
+        let path = format!(
+            "/Library/LaunchDaemons/org.openvpn.helper{}.plist",
+            "LongName".repeat(repeats)
+        );
+        let entry = AuditEntry {
+            id: "org.openvpn.helper".into(),
+            name: "OpenVPN".into(),
+            user: "root".into(),
+            autostart: vec![startup(
+                AutostartKind::LaunchDaemon,
+                Some(&path),
+                "org.openvpn.helper",
+            )],
+            ..Default::default()
+        };
+        let pending = PendingConfirm {
+            entry_id: entry.id.clone(),
+            plan: plan_action(
+                &entry,
+                ActionKind::RemoveAutostart,
+                Path::new("/Users/alice/.macpulse-quarantine"),
+            )
+            .unwrap(),
+        };
+        let verdict = Verdict {
+            tone: VerdictTone::Warn,
+            text: "OpenVPN helper attribution. ".repeat(20),
+        };
+        let frame = |events| {
+            let mut event = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(2.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    event = render_inspector(
+                        ui,
+                        &p,
+                        lang,
+                        Some(&entry),
+                        Some(&verdict),
+                        &TelemetryHistory::default(),
+                        false,
+                        false,
+                        &mut String::new(),
+                        Some(&pending),
+                    );
+                });
+            });
+            (output, event)
+        };
+        let (output, _) = frame(vec![]);
+        let card = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(shape) if shape.fill == p.red.gamma_multiply(0.08) => Some(shape.rect),
+                _ => None,
+            })
+            .expect("confirmation card");
+        assert!(card.height() <= 140.0, "oversized confirmation: {card:?}");
+        let preview = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(shape)
+                    if shape
+                        .galley
+                        .text()
+                        .starts_with("$ sudo launchctl bootout system/org.openvpn.helper") =>
+                {
+                    Some(shape)
+                }
+                _ => None,
+            })
+            .expect("concise command preview");
+        let text_rect = preview.galley.rect.translate(preview.pos.to_vec2());
+        assert!(text_rect.left() >= card.left() && text_rect.right() <= card.right());
+        if repeats > 0 {
+            assert!(preview.galley.rows.len() > 2, "long command did not wrap");
+        }
+        for (caption, expected) in [(l.execute, ExecuteConfirm), (l.cancel, CancelConfirm)] {
+            let pos = painted_center(&output, caption).expect("confirmation button is visible");
+            assert!(card.contains(pos));
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            assert_eq!(frame(vec![button(false)]).1, Some(expected));
+        }
+    }
+}
+
+#[test]
 fn retina_root_inspector_dispatches_actions_and_scopes_confirmation() {
     use InspectorEvent::*;
 

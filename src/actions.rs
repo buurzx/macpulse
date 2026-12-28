@@ -38,6 +38,27 @@ pub struct PlannedAction {
     pub pid: Option<u32>,
 }
 
+impl PlannedAction {
+    /// Summarizes the operation for display; execution still checks `display_cmd`.
+    pub fn preview_summary(&self) -> String {
+        if self.kind == ActionKind::RemoveAutostart
+            && let (Some(path), Some(dest), Some(label)) =
+                (&self.target_path, &self.quarantine_dest, &self.plist_label)
+        {
+            let sudo = if self.requires_admin { "sudo " } else { "" };
+            let domain = if path.starts_with("/Library/LaunchDaemons/") {
+                "system"
+            } else {
+                "gui"
+            };
+            let source = escape_posix_single(&path.to_string_lossy());
+            let dir = escape_posix_single(&quarantine_dir(dest).to_string_lossy());
+            return format!("{sudo}launchctl bootout {domain}/{label}\n{sudo}mv {source} {dir}");
+        }
+        self.display_cmd.clone()
+    }
+}
+
 pub fn escape_posix_single(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }

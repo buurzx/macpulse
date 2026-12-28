@@ -45,11 +45,63 @@ pub struct HeaderActions {
     pub paused: bool,
     pub deep_scan_clicked: bool,
 }
+pub(super) fn pill_button(
+    ui: &mut Ui,
+    button: Button<'_>,
+    radius: u8,
+    fill: Color32,
+    hover: Color32,
+    enabled: bool,
+) -> Response {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        let widgets = &mut visuals.widgets;
+        for (state, fill) in [
+            (&mut widgets.inactive, fill),
+            (&mut widgets.hovered, hover),
+            (&mut widgets.active, hover),
+        ] {
+            state.bg_stroke = Stroke::NONE;
+            state.weak_bg_fill = fill;
+            state.expansion = 0.0;
+        }
+        let button = button.corner_radius(radius).stroke(Stroke::NONE);
+        if enabled {
+            ui.add(button)
+        } else {
+            // The caller supplies muted colors; do not dim them a second time.
+            visuals.disabled_alpha = 1.0;
+            ui.add_enabled(false, button.fill(fill))
+        }
+    })
+    .inner
+}
+
+fn segment<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, value: &mut T, choice: T, name: &str) {
+    let (label, fill, hover) = if *value == choice {
+        (
+            RichText::new(name).color(p.text).strong(),
+            p.sel_bg,
+            p.sel_bg,
+        )
+    } else {
+        (
+            RichText::new(name).color(p.dim),
+            Color32::TRANSPARENT,
+            Color32::from_white_alpha(12),
+        )
+    };
+    if pill_button(ui, Button::new(label), 5, fill, hover, true).clicked() {
+        *value = choice;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
 pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_system: bool, lang: Lang, theme: ThemeId, paused: bool, deep_scan: bool) -> HeaderActions {
     let l = labels(lang);
     let mut actions = HeaderActions { show_apple_system, lang, theme, paused, deep_scan_clicked: false };
+    let neutral_hover = Color32::from_white_alpha(20);
     let left = |ui: &mut Ui| {
         ui.label(RichText::new("◈").color(p.cyan));
         ui.label(RichText::new("MACPULSE").strong());
@@ -57,8 +109,8 @@ pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_s
         ui.add_space(10.0 - ui.spacing().item_spacing.x);
         let apple = if show_apple_system { l.apple_shown } else { l.apple_hidden };
         let pill = Button::new(format!("[S] {apple} {}", snapshot.telemetry.hidden_apple_count))
-            .corner_radius(10).wrap_mode(TextWrapMode::Extend);
-        actions.show_apple_system ^= ui.add(pill).clicked();
+            .wrap_mode(TextWrapMode::Extend);
+        actions.show_apple_system ^= pill_button(ui, pill, 7, p.panel_alt, neutral_hover, true).clicked();
     };
     let right = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -67,23 +119,23 @@ pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_s
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (text, color) = if deep_scan { (l.deep_active, p.green) } else { (l.deep_scan, p.amber) };
-            let scan = Button::new(RichText::new(text).size(11.0).color(color).strong())
-                .fill(color.gamma_multiply(0.12)).stroke(Stroke::new(1.0, color));
-            actions.deep_scan_clicked = ui.add(scan).clicked();
-            actions.paused ^= ui.button(if paused { l.resume } else { l.pause }).clicked();
+            let scan = Button::new(RichText::new(text).size(11.0).color(color).strong());
+            actions.deep_scan_clicked = pill_button(ui, scan, 7, color.gamma_multiply(0.14), color.gamma_multiply(0.24), true).clicked();
+            let pause = Button::new(if paused { l.resume } else { l.pause });
+            actions.paused ^= pill_button(ui, pause, 7, p.panel_alt, neutral_hover, true).clicked();
         });
-        let segments = Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border))
-            .corner_radius(5).inner_margin(Margin::symmetric(3, 2));
+        let segments = Frame::new().fill(p.panel).stroke(Stroke::new(1.0, Color32::from_white_alpha(14)))
+            .corner_radius(7).inner_margin(Margin::symmetric(3, 2));
         segments.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for (choice, name) in [(ThemeId::Mono, "Mono"), (ThemeId::Gruvbox, "Gruvbox"), (ThemeId::Tokyo, "Tokyo")] {
-                ui.selectable_value(&mut actions.theme, choice, name);
+                segment(ui, p, &mut actions.theme, choice, name);
             }
         });
         segments.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for (choice, name) in [(Lang::En, "EN"), (Lang::Ru, "RU")] {
-                ui.selectable_value(&mut actions.lang, choice, name);
+                segment(ui, p, &mut actions.lang, choice, name);
             }
         });
     };
