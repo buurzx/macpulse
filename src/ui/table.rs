@@ -99,6 +99,8 @@ pub fn filtered_entries<'a>(
     (visible, hidden)
 }
 
+pub(super) const SEARCH_ID: &str = "macpulse-search";
+
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
 pub fn render_filter_bar(
@@ -139,7 +141,7 @@ pub fn render_filter_bar(
     });
     let mut search = |ui: &mut Ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let width = ui.available_width().min(200.0);
-        let r = ui.add(TextEdit::singleline(search_query).font(FontId::monospace(11.0))
+        let r = ui.add(TextEdit::singleline(search_query).id(Id::new(SEARCH_ID)).font(FontId::monospace(11.0))
             .hint_text(l.search).desired_width(width).margin(Margin { left: 22, right: 8, top: 4, bottom: 4 })
             .background_color(p.panel));
         if focus_search { r.request_focus(); }
@@ -168,7 +170,7 @@ const ROW_HEIGHT: f32 = 27.0;
 #[rustfmt::skip]
 pub fn render_process_table(
     ui: &mut Ui, p: &Palette, lang: Lang, entries: &[&AuditEntry], selected_id: Option<&str>,
-    deep_scan: bool, sort_col: SortColumn, sort_dir: SortDir, hidden_apple_matches: usize,
+    deep_scan: bool, sort_col: SortColumn, sort_dir: SortDir, hidden_apple_matches: usize, follow_selection: bool,
 ) -> TableOutcome {
     let l = labels(lang);
     let captions = [(l.process, Some(SortColumn::Name)), (l.port, None),
@@ -199,7 +201,13 @@ pub fn render_process_table(
         }
         ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, p.border));
         ui.spacing_mut().item_spacing.y = 0.0;
-        ScrollArea::vertical().max_height(345.0).auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
+        let hint_height = if hidden_apple_matches > 0 { 32.0 } else { 0.0 };
+        let height = (ui.available_height() - hint_height).max(0.0);
+        ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
+            if follow_selection && let Some(i) = entries.iter().position(|e| selected == Some(e.id.as_str())) {
+                let pos = ui.next_widget_position() + vec2(0.0, (i as f32 - range.start as f32) * ROW_HEIGHT);
+                ui.scroll_to_rect(Rect::from_min_size(pos, vec2(1.0, ROW_HEIGHT)), None);
+            }
             for entry in &entries[range] {
                 let (_, r) = ui.allocate_space(vec2(header.width(), ROW_HEIGHT));
                 let response = ui.interact(r, ui.id().with(&entry.id), Sense::click());

@@ -1,0 +1,314 @@
+use super::{i18n::labels, inspector::*, table::*, telemetry::*, theme::*};
+#[rustfmt::skip]
+use crate::{
+    actions::{ActionKind, DeepScanData, PlannedAction, apply_deep_scan, execute_action, plan_action, run_deep_scan},
+    audit::{VerdictTone, apply_audit, build_verdict, detect_orphan, installed_app_names, store::*},
+    collect::{Collector, proc_net::NetTracker}, model::{AuditEntry, FilterTab, Lang, Snapshot, ThemeId, TrustStatus},
+};
+use eframe::{egui::*, icon_data::IconDataExt};
+#[rustfmt::skip]
+use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
+
+pub fn step_selection(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
+    step_index(ids.iter().map(String::as_str), current, delta).map(|i| ids[i].clone())
+}
+
+#[rustfmt::skip]
+fn step_index<'a>(mut ids: impl ExactSizeIterator<Item = &'a str>, current: Option<&str>, delta: isize) -> Option<usize> {
+    let last = ids.len().checked_sub(1)?;
+    Some(current.and_then(|id| ids.position(|row| row == id)).map_or(0, |i| i.saturating_add_signed(delta).min(last)))
+}
+
+#[rustfmt::skip]
+enum Update { HostRam(f64), Deep(Result<DeepScanData, String>), Action(Result<String, String>) }
+
+#[rustfmt::skip]
+struct Background {
+    snapshots: mpsc::Receiver<(Snapshot, Vec<String>)>, refresh: mpsc::SyncSender<()>, pause: Arc<AtomicBool>,
+    updates: mpsc::Receiver<Update>, send: mpsc::Sender<Update>, ctx: Context,
+    last_tick: Option<Instant>, action_busy: bool,
+}
+
+#[rustfmt::skip]
+impl Background {
+    fn start(ctx: Context) -> Self {
+        let (send_snapshot, snapshots) = mpsc::sync_channel(1);
+        let (send, updates) = mpsc::channel();
+        let (refresh, wake) = mpsc::sync_channel(1);
+        let pause = Arc::new(AtomicBool::new(false));
+        let (ctx_worker, host, paused) = (ctx.clone(), send.clone(), Arc::clone(&pause));
+        thread::spawn(move || {
+            let ram = Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()
+                .and_then(|o| std::str::from_utf8(&o.stdout).ok()?.trim().parse::<f64>().ok()).unwrap_or_default();
+            if host.send(Update::HostRam(ram / 1024_f64.powi(3))).is_err() { return; }
+            ctx_worker.request_repaint();
+            let (mut collector, mut manual) = (Collector::default(), true);
+            loop {
+                let tick = Instant::now();
+                if manual || !paused.load(Relaxed) {
+                    if send_snapshot.send((collector.collect(), installed_app_names(Path::new("/Applications")))).is_err() { break; }
+                    ctx_worker.request_repaint();
+                }
+                manual = match wake.recv_timeout(Duration::from_secs(1).saturating_sub(tick.elapsed())) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+            }
+        });
+        Self { snapshots, updates, send, refresh, pause, ctx, last_tick: None, action_busy: false }
+    }
+    fn run(&self, task: impl FnOnce() -> Update + Send + 'static) {
+        let (send, ctx) = (self.send.clone(), self.ctx.clone());
+        thread::spawn(move || { if send.send(task()).is_ok() { ctx.request_repaint(); } });
+    }
+}
+
+#[rustfmt::skip]
+pub struct MacPulseApp {
+    pub state: AppState,
+    state_path: PathBuf, quarantine_dir: PathBuf,
+    snapshot: Snapshot, history: TelemetryHistory, installed_apps: Vec<String>, host_ram_gb: f64,
+    active_filter: FilterTab, search_query: String, focus_search: bool, show_apple_system: bool, paused: bool,
+    deep_scan: bool, deep_scan_busy: bool, deep_scan_data: Option<DeepScanData>,
+    sort_col: SortColumn, sort_dir: SortDir,
+    pub selected_id: Option<String>,
+    note_draft: String,
+    pub pending_confirm: Option<PendingConfirm>,
+    pub toast: (String, VerdictTone),
+    pub screenshot: Option<PathBuf>,
+    background: Option<Background>,
+    base_snapshot: Option<Snapshot>, applied_theme: Option<ThemeId>,
+}
+
+#[rustfmt::skip]
+impl MacPulseApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        let state_path = default_state_path();
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let mut app = Self::for_test(Snapshot::default(), load_state(&state_path), state_path, home.join(".macpulse-quarantine"));
+        app.background = Some(Background::start(cc.egui_ctx.clone())); app
+    }
+    pub fn for_test(snapshot: Snapshot, state: AppState, state_path: PathBuf, quarantine_dir: PathBuf) -> Self {
+        let mut app = Self {
+            state, state_path, quarantine_dir, snapshot, history: TelemetryHistory::default(), installed_apps: Vec::new(),
+            host_ram_gb: 0.0, active_filter: FilterTab::All, search_query: String::new(), focus_search: false,
+            show_apple_system: false, paused: false, deep_scan: false, deep_scan_busy: false, deep_scan_data: None,
+            sort_col: SortColumn::Traffic, sort_dir: SortDir::Desc, selected_id: None, note_draft: String::new(),
+            pending_confirm: None, toast: (String::new(), VerdictTone::Info), background: None, screenshot: None,
+            base_snapshot: None, applied_theme: None,
+        };
+        app.audit(); app
+    }
+    pub fn toggle_lang(&mut self) {
+        self.state.lang = if self.state.lang == Lang::Ru { Lang::En } else { Lang::Ru };
+        self.toast.0.clear(); self.persist();
+    }
+    pub fn set_theme(&mut self, theme: ThemeId) { if self.state.theme != theme { self.state.theme = theme; self.persist(); } }
+    fn persist(&mut self) {
+        if let Err(err) = save_state(&self.state_path, &self.state) { self.error("Не удалось сохранить настройки", "Could not save settings", &err.to_string()); }
+    }
+    fn tr<'a>(&self, ru: &'a str, en: &'a str) -> &'a str { if self.state.lang == Lang::Ru { ru } else { en } }
+    fn error(&mut self, ru: &str, en: &str, detail: &str) { self.toast = (format!("{}: {detail}", self.tr(ru, en)), VerdictTone::Danger); }
+    fn status(&mut self, ru: &str, en: &str) { self.toast = (self.tr(ru, en).into(), VerdictTone::Info); }
+    fn refresh(&self) { if let Some(bg) = &self.background { let _ = bg.refresh.try_send(()); } }
+    fn entry(&self) -> Option<&AuditEntry> { let id = self.selected_id.as_deref()?; self.snapshot.entries.iter().find(|e| e.id == id) }
+    fn trust_keys(entry: &AuditEntry) -> impl Iterator<Item = &str> { std::iter::once(entry.id.as_str()).chain(entry.autostart.iter().map(|item| item.label.as_str())) }
+    fn note<'a>(&'a self, entry: &'a AuditEntry) -> Option<&'a Option<String>> { Self::trust_keys(entry).find_map(|key| self.state.trusted.get(key)) }
+
+    fn audit(&mut self) {
+        let trusted = &self.state.trusted;
+        for entry in &mut self.snapshot.entries {
+            if entry.trust == TrustStatus::Ok && !Self::trust_keys(entry).any(|key| trusted.contains_key(key)) {
+                entry.trust = match (entry.pid, entry.user.as_str()) { (None, _) => TrustStatus::Stopped, (Some(_), "root") => TrustStatus::Root, _ => TrustStatus::New };
+            }
+        }
+        apply_audit(&mut self.snapshot, trusted, Path::exists, &self.installed_apps);
+    }
+    fn select(&mut self, id: Option<String>) {
+        if self.selected_id == id { return; }
+        (self.selected_id, self.pending_confirm) = (id, None);
+        self.note_draft = self.entry().and_then(|e| self.note(e)).and_then(Clone::clone).unwrap_or_default();
+    }
+    fn plan(&mut self, kind: ActionKind) -> Option<PlannedAction> {
+        plan_action(self.entry()?, kind, &self.quarantine_dir)
+            .inspect_err(|err| self.error("Действие недоступно", "Action unavailable", err)).ok()
+    }
+    fn execute(&mut self, plan: PlannedAction) {
+        if let Some(bg) = &mut self.background { bg.action_busy = true; bg.run(move || Update::Action(execute_action(&plan))); }
+    }
+    pub fn apply_inspector_event(&mut self, event: InspectorEvent) {
+        use InspectorEvent::*;
+        match event {
+            ExecuteConfirm | RevealInFinder | OpenLoginItems if self.deep_scan_busy || self.background.as_ref().is_some_and(|bg| bg.action_busy) =>
+                self.status("Дождитесь завершения текущей операции", "Wait for the current operation to finish"),
+            TriggerDeepScan => self.toggle_deep_scan(),
+            CancelConfirm => self.pending_confirm = None,
+            RequestConfirm(kind) => self.pending_confirm = self.plan(kind).zip(self.selected_id.clone())
+                .map(|(plan, entry_id)| PendingConfirm { entry_id, plan }),
+            ExecuteConfirm => {
+                if let Some(pending) = self.pending_confirm.take() && self.selected_id.as_deref() == Some(&pending.entry_id)
+                    && self.plan(pending.plan.kind).as_ref() == Some(&pending.plan) { self.execute(pending.plan); }
+            }
+            RevealInFinder | OpenLoginItems => {
+                let kind = if event == RevealInFinder { ActionKind::RevealInFinder } else { ActionKind::OpenLoginItems };
+                if let Some(plan) = self.plan(kind) { self.execute(plan); }
+            }
+            ToggleTrust | SaveNote(_) => {
+                let Some(entry) = self.snapshot.entries.iter().find(|e| Some(e.id.as_str()) == self.selected_id.as_deref() && !e.is_apple_system) else { return; };
+                let trusted_key = Self::trust_keys(entry).find(|key| self.state.trusted.contains_key(*key));
+                if let SaveNote(note) = event {
+                    let Some(key) = trusted_key else { return; };
+                    self.note_draft.clone_from(&note); self.state.trusted.insert(key.into(), Some(note));
+                } else if trusted_key.is_some() {
+                    for key in Self::trust_keys(entry) { self.state.trusted.remove(key); }
+                    self.note_draft.clear();
+                } else { self.state.trusted.insert(trust_key(entry), None); }
+                self.audit(); self.status("Сохранено", "Saved"); self.persist();
+            }
+        }
+    }
+    fn toggle_deep_scan(&mut self) {
+        if self.deep_scan {
+            (self.deep_scan, self.deep_scan_data) = (false, None);
+            if let Some(base) = self.base_snapshot.take() { self.snapshot = base; self.audit(); }
+        } else if let Some(bg) = &self.background && !self.deep_scan_busy && !bg.action_busy {
+            self.deep_scan_busy = true; bg.run(|| Update::Deep(run_deep_scan()));
+            self.status("Запрошено сканирование", "Deep Scan requested");
+        }
+    }
+    fn merge_deep_scan(&mut self) {
+        if let Some(data) = &self.deep_scan_data {
+            self.base_snapshot = Some(self.snapshot.clone());
+            apply_deep_scan(&mut self.snapshot, data, &mut NetTracker::default(), 0.0);
+        }
+        self.audit();
+    }
+    fn drain(&mut self) {
+        while let Some(update) = self.background.as_ref().and_then(|bg| bg.updates.try_recv().ok()) {
+            match update {
+                Update::HostRam(ram) => self.host_ram_gb = ram,
+                Update::Deep(Ok(data)) => {
+                    // A one-shot counter sample cannot produce rates; retain only the metadata.
+                    self.deep_scan_data = Some(DeepScanData { bytes_by_pid: Default::default(), ..data });
+                    (self.deep_scan_busy, self.deep_scan) = (false, true); self.merge_deep_scan();
+                    self.status("Сканирование завершено", "Deep Scan complete");
+                }
+                Update::Deep(Err(err)) => { self.deep_scan_busy = false; self.error("Сканирование не выполнено", "Deep Scan failed", &err); }
+                Update::Action(result) => {
+                    if let Some(bg) = &mut self.background { bg.action_busy = false; }
+                    match result {
+                        Ok(_) => { self.status("Действие выполнено", "Action complete"); self.refresh(); }
+                        Err(err) => self.error("Действие не выполнено", "Action failed", &err),
+                    }
+                }
+            }
+        }
+        while let Some(bg) = &mut self.background {
+            let Ok((snapshot, apps)) = bg.snapshots.try_recv() else { break; };
+            let dt = bg.last_tick.replace(Instant::now()).map_or(0.0, |then| then.elapsed().as_secs_f64());
+            (self.snapshot, self.installed_apps) = (snapshot, apps);
+            self.merge_deep_scan(); self.history.push_snapshot(&self.snapshot, dt);
+        }
+    }
+    fn hotkeys(&mut self, ctx: &Context) -> isize {
+        let focus = ctx.memory(|m| m.focused());
+        let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        if key(Key::Escape) {
+            if self.pending_confirm.take().is_none() && focus == Some(Id::new(SEARCH_ID)) { ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID))); }
+            return 0;
+        }
+        if focus.is_some_and(|id| TextEdit::load_state(ctx, id).is_some()) { return 0; }
+        if key(Key::Slash) { self.focus_search = true; }
+        if key(Key::K) { self.apply_inspector_event(InspectorEvent::RequestConfirm(ActionKind::StopProcess)); }
+        if key(Key::A) { self.apply_inspector_event(InspectorEvent::RequestConfirm(ActionKind::RemoveAutostart)); }
+        if key(Key::T) { self.apply_inspector_event(InspectorEvent::ToggleTrust); }
+        if key(Key::D) { self.toggle_deep_scan(); }
+        if key(Key::S) { self.show_apple_system ^= true; }
+        if key(Key::R) { self.refresh(); self.status("Запрошено обновление", "Refresh requested"); }
+        if key(Key::L) { self.toggle_lang(); }
+        isize::from(key(Key::ArrowDown)) - isize::from(key(Key::ArrowUp))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/app_regressions.rs"]
+mod regressions;
+#[rustfmt::skip]
+impl eframe::App for MacPulseApp {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.drain();
+        if let Some(path) = &self.screenshot {
+            if let Some(image) = ctx.input(|i| i.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(Arc::clone(image)) } else { None })) {
+                let png = IconData { width: image.width() as u32, height: image.height() as u32, rgba: image.pixels.iter().flat_map(|c| c.to_array()).collect() };
+                if let Err(err) = png.to_png_bytes().and_then(|bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())) {
+                    eprintln!("{}: {err}", path.display()); std::process::exit(1);
+                }
+                self.screenshot = None;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else if self.background.as_ref().is_some_and(|bg| bg.last_tick.is_some()) || ctx.input(|i| i.time >= 2.0) {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default())); ctx.request_repaint();
+            } else { ctx.request_repaint_after(Duration::from_secs(2)); }
+        }
+        let (delta, theme) = (self.hotkeys(ctx), self.state.theme);
+        if self.applied_theme != Some(theme) { apply_theme(ctx, theme); self.applied_theme = Some(theme); }
+        let (p, lang) = (Palette::for_theme(theme), self.state.lang);
+        let l = labels(lang);
+        TopBottomPanel::bottom("keys").frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 8))).show(ctx, |ui| {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                for hint in [l.key_select, l.key_search, l.key_stop, l.key_autostart, l.key_trust, l.key_deep_scan, l.key_system, l.key_refresh, l.key_language] {
+                    let (key, caption) = hint.split_at(hint.find(' ').unwrap_or(hint.len()));
+                    let mut job = text::LayoutJob::default();
+                    for (text, color) in [(key, p.cyan), (caption, p.dim)] { job.append(text, 0.0, TextFormat { font_id: FontId::monospace(10.0), color, ..Default::default() }); }
+                    ui.label(job);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let color = match self.toast.1 { VerdictTone::Info => p.green, VerdictTone::Warn => p.amber, VerdictTone::Danger => p.red };
+                    let text = if self.toast.0.is_empty() { l.footer_hint } else { &self.toast.0 };
+                    ui.add(Label::new(RichText::new(text).size(10.0).color(color)).truncate()).on_hover_text(text);
+                });
+            });
+        });
+        CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(16)).show(ctx, |ui| {
+            let header = render_header(ui, &p, &self.snapshot, self.show_apple_system, lang, theme, self.paused, self.deep_scan);
+            self.show_apple_system = header.show_apple_system;
+            if header.lang != lang { self.toggle_lang(); }
+            if header.theme != theme { self.set_theme(header.theme); ctx.request_repaint(); }
+            if header.paused != self.paused {
+                self.paused = header.paused;
+                if let Some(bg) = &self.background { bg.pause.store(self.paused, Relaxed); }
+                if !self.paused { self.refresh(); }
+            }
+            if header.deep_scan_clicked { self.toggle_deep_scan(); }
+            ui.add_space(6.0);
+            let (all, counts) = compute_counts(&self.snapshot, self.show_apple_system, self.deep_scan);
+            if let Some(tab) = render_telemetry_strip(ui, &p, lang, &self.snapshot, &self.history, self.host_ram_gb, self.deep_scan, counts) { self.active_filter = tab; }
+            self.active_filter = render_filter_bar(ui, &p, lang, self.active_filter, all, counts, &mut self.search_query, std::mem::take(&mut self.focus_search));
+            let (left, height) = ((ui.available_width() - 10.0) * 0.6, ui.available_height());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let outcome = ui.vertical(|ui| {
+                    ui.set_width(left); ui.set_height(height);
+                    let (entries, hidden) = filtered_entries(&self.snapshot, self.show_apple_system, self.active_filter, &self.search_query, self.deep_scan, self.sort_col, self.sort_dir);
+                    let next = step_index(entries.iter().map(|e| e.id.as_str()), self.selected_id.as_deref(), delta).map(|i| entries[i].id.as_str());
+                    render_process_table(ui, &p, lang, &entries, next, self.deep_scan, self.sort_col, self.sort_dir, hidden, delta != 0)
+                }).inner;
+                self.select(outcome.selected_id);
+                (self.sort_col, self.sort_dir) = (outcome.sort_col, outcome.sort_dir);
+                self.show_apple_system |= outcome.reveal_apple_clicked;
+                let entry = self.selected_id.as_deref().and_then(|id| self.snapshot.entries.iter().find(|e| e.id == id));
+                let note = entry.and_then(|e| self.note(e));
+                let trusted = note.is_some();
+                let verdict = entry.map(|e| build_verdict(e, lang, self.deep_scan, note.and_then(Option::as_deref),
+                    (e.trust == TrustStatus::Orphan).then(|| detect_orphan(e, Path::exists, &self.installed_apps)).flatten()));
+                let event = ui.vertical(|ui| {
+                    ui.set_width(ui.available_width()); ui.set_height(height);
+                    render_inspector(ui, &p, lang, entry, verdict.as_ref(), &self.history, self.deep_scan, trusted, &mut self.note_draft, self.pending_confirm.as_ref())
+                }).inner;
+                if let Some(event) = event { self.apply_inspector_event(event); }
+            });
+        });
+    }
+}

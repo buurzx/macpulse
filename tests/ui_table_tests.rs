@@ -335,6 +335,7 @@ fn retina_filter_bar_and_table_dispatch_interactions() {
                         sort.0,
                         sort.1,
                         1,
+                        false,
                     );
                     selected = outcome.selected_id;
                     sort = (outcome.sort_col, outcome.sort_dir);

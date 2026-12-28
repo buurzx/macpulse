@@ -63,7 +63,7 @@ pub fn render_inspector(ui: &mut Ui, p: &Palette, lang: Lang, entry: Option<&Aud
         None => format!("{} · {}", l.stopped, e.user),
     });
     btop_panel(ui, p, "4", l.inspector, subtitle.as_deref().unwrap_or("—"), false, |ui| {
-        let height = ui.available_height().clamp(0.0, 368.0);
+        let height = ui.available_height().max(0.0);
         let Some(e) = entry else {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::centered_and_justified(Direction::TopDown), |ui| {
                 ui.label(text(l.no_selection, 11.0, p.dim));
