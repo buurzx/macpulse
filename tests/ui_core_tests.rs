@@ -1,9 +1,11 @@
 use eframe::egui::{self, Color32};
 use macpulse::{
-    model::{AuditEntry, FilterTab, Lang, Snapshot, SystemTelemetry, ThemeId},
+    model::{AuditEntry, FilterTab, InterfaceBadge, Lang, Snapshot, SystemTelemetry, ThemeId},
     ui::{
         i18n::{fmt_bytes, fmt_compact_rate, fmt_rate, labels},
-        telemetry::{HygieneCounts, TelemetryHistory, render_header, render_telemetry_strip},
+        telemetry::{
+            HeaderActions, HygieneCounts, TelemetryHistory, render_header, render_telemetry_strip,
+        },
         theme::{Palette, apply_theme, install_fonts},
     },
 };
@@ -46,6 +48,274 @@ fn labels_are_localized_across_the_shell() {
         assert!(ru.chars().any(|c| ('А'..='я').contains(&c)));
         assert!(en.chars().any(|c| c.is_ascii_alphabetic()));
         assert_ne!(ru, en);
+    }
+}
+
+#[test]
+fn deep_scan_labels_do_not_use_lock_emojis() {
+    for lang in [Lang::Ru, Lang::En] {
+        let l = labels(lang);
+        for text in [
+            l.deep_scan,
+            l.deep_active,
+            l.deep_scan_required,
+            l.traffic_hidden,
+        ] {
+            assert!(!text.contains(['🔒', '🔓']), "{lang:?}: {text}");
+        }
+    }
+}
+
+fn retina_input(width: f32, events: Vec<egui::Event>) -> egui::RawInput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width, 500.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(2.0);
+    input
+}
+
+fn painted_text(output: &egui::FullOutput) -> impl Iterator<Item = &egui::epaint::TextShape> {
+    output.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Text(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn text_rect(output: &egui::FullOutput, caption: &str) -> egui::Rect {
+    let text = painted_text(output)
+        .find(|text| text.galley.text() == caption)
+        .unwrap_or_else(|| panic!("missing painted text: {caption}"));
+    text.galley.rect.translate(text.pos.to_vec2())
+}
+
+#[test]
+fn desktop_header_stays_on_one_row_and_routes_controls() {
+    use egui::{Event, Modifiers, PointerButton};
+
+    for lang in [Lang::Ru, Lang::En] {
+        let ctx = egui::Context::default();
+        let theme = ThemeId::Tokyo;
+        let palette = Palette::for_theme(theme);
+        install_fonts(&ctx);
+        apply_theme(&ctx, theme);
+        let mut snapshot = Snapshot::default();
+        snapshot.telemetry.hidden_apple_count = 148;
+        let frame = |width, events| {
+            let mut height = 0.0;
+            let mut actions = Default::default();
+            let output = ctx.run(retina_input(width, events), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let top = ui.next_widget_position().y;
+                        actions = render_header(
+                            ui, &palette, &snapshot, false, lang, theme, false, false,
+                        );
+                        height = ui.next_widget_position().y - top;
+                    });
+            });
+            (output, height, actions)
+        };
+        let l = labels(lang);
+        let apple = format!("[S] {} 148", l.apple_hidden);
+        let captions = [
+            "v0.1",
+            &apple,
+            "RU",
+            "EN",
+            "Tokyo",
+            "Gruvbox",
+            "Mono",
+            l.pause,
+            l.deep_scan,
+        ];
+        for width in [920.0, 1148.0] {
+            let (output, height, _) = frame(width, vec![]);
+            assert!(height <= 44.0, "{lang:?} at {width}: {height}px");
+            let rects = captions.map(|text| text_rect(&output, text));
+            assert!(
+                rects
+                    .windows(2)
+                    .all(|pair| pair[0].right() < pair[1].left())
+            );
+            assert!(
+                rects
+                    .iter()
+                    .all(|rect| rect.y_range().contains(rects[0].center().y))
+            );
+            assert!(rects[8].right() > width - 12.0, "{lang:?} at {width}");
+        }
+
+        let (narrow, height, _) = frame(828.0, vec![]);
+        assert!(height <= 68.0, "{lang:?} at 828: {height}px");
+        assert!(text_rect(&narrow, l.deep_scan).top() > text_rect(&narrow, &apple).bottom());
+        assert!(captions.iter().all(|caption| {
+            let rect = text_rect(&narrow, caption);
+            rect.left() >= 0.0 && rect.right() <= 828.0
+        }));
+
+        let (output, _, initial) = frame(1148.0, vec![]);
+        let other_lang = if lang == Lang::Ru { Lang::En } else { Lang::Ru };
+        let other_label = if lang == Lang::Ru { "EN" } else { "RU" };
+        for (caption, expected) in [
+            (
+                apple.as_str(),
+                HeaderActions {
+                    show_apple_system: true,
+                    ..initial
+                },
+            ),
+            (
+                other_label,
+                HeaderActions {
+                    lang: other_lang,
+                    ..initial
+                },
+            ),
+            (
+                "Gruvbox",
+                HeaderActions {
+                    theme: ThemeId::Gruvbox,
+                    ..initial
+                },
+            ),
+            (
+                l.pause,
+                HeaderActions {
+                    paused: true,
+                    ..initial
+                },
+            ),
+            (
+                l.deep_scan,
+                HeaderActions {
+                    deep_scan_clicked: true,
+                    ..initial
+                },
+            ),
+        ] {
+            let pos = text_rect(&output, caption).center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(1148.0, vec![Event::PointerMoved(pos), button(true)]);
+            assert_eq!(frame(1148.0, vec![button(false)]).2, expected, "{caption}");
+        }
+    }
+}
+
+#[test]
+fn seven_interfaces_keep_the_retina_telemetry_strip_compact() {
+    let ctx = egui::Context::default();
+    let palette = Palette::for_theme(ThemeId::Tokyo);
+    install_fonts(&ctx);
+    apply_theme(&ctx, ThemeId::Tokyo);
+    let mut snapshot = snapshot(1454.0, 184.0);
+    for (lang, rx_bytes, totals, names, expected) in [
+        (
+            Lang::Ru,
+            5_000_000,
+            "↓ 4.8 MB · ↑ 4.6 MB",
+            &["utun0", "utun1", "utun2", "en0", "utun3", "utun4", "utun6"][..],
+            ["en0", "utun0", "utun1", "utun2", "utun3", "+2"],
+        ),
+        (
+            Lang::Ru,
+            13_000_000,
+            "↓ 12.4 MB · ↑ 4.6 MB",
+            &[
+                "utun0", "utun1", "en1", "en0", "utun1", "lo0", "utun2", "utun3",
+            ][..],
+            ["en1", "en0", "utun0", "utun1", "utun2", "utun3"],
+        ),
+        (
+            Lang::En,
+            13_000_000,
+            "↓ 12.4 MB · ↑ 4.6 MB",
+            &["utun0", "utun1", "utun2", "en0", "utun3", "utun4", "utun6"][..],
+            ["en0", "utun0", "utun1", "utun2", "utun3", "+2"],
+        ),
+    ] {
+        let history = TelemetryHistory {
+            session_rx_bytes: rx_bytes,
+            session_tx_bytes: 4_800_000,
+            ..Default::default()
+        };
+        snapshot.telemetry.interfaces = names
+            .iter()
+            .map(|&name| InterfaceBadge {
+                name: name.into(),
+                addresses: vec![],
+                peers: vec![],
+            })
+            .collect();
+        let mut height = 0.0;
+        let output = ctx.run(retina_input(1148.0, vec![]), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let top = ui.next_widget_position().y;
+                    render_telemetry_strip(
+                        ui,
+                        &palette,
+                        lang,
+                        &snapshot,
+                        &history,
+                        16.0,
+                        false,
+                        HygieneCounts::default(),
+                    );
+                    height = ui.next_widget_position().y - top;
+                });
+        });
+        assert!(height <= 145.0, "strip height: {height}px");
+        let chips: Vec<_> = painted_text(&output)
+            .filter(|text| {
+                let name = text.galley.text();
+                name.starts_with("en")
+                    || name.starts_with("utun")
+                    || name.starts_with('+')
+                    || name == "lo0"
+            })
+            .map(|text| {
+                let name = text.galley.text();
+                assert_eq!(text.galley.rows.len(), 1, "{name}");
+                name
+            })
+            .collect();
+        assert_eq!(chips, expected);
+        assert!(
+            text_rect(&output, labels(lang).session).right() < text_rect(&output, totals).left()
+        );
+
+        let panels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(panel)
+                    if panel.fill == palette.panel && panel.rect.width() > 300.0 =>
+                {
+                    Some(panel.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let [net, hygiene] = panels.as_slice() else {
+            panic!("expected two telemetry panels: {panels:?}");
+        };
+        assert!((net.bottom() - hygiene.bottom()).abs() <= 1.0, "{panels:?}");
     }
 }
 
@@ -158,7 +428,7 @@ fn invalid_inputs_do_not_corrupt_session_totals() {
 
 #[test]
 fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
-    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, Shape, pos2, vec2};
+    use egui::{Event, Modifiers, PointerButton, vec2};
     let ctx = egui::Context::default();
     let palette = Palette::for_theme(ThemeId::Tokyo);
     install_fonts(&ctx);
@@ -167,18 +437,8 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
     let mut history = TelemetryHistory::default();
     history.push_snapshot(&snapshot, 1.0);
     let frame = |events| {
-        let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1080.0, 500.0))),
-            events,
-            ..Default::default()
-        };
-        input
-            .viewports
-            .get_mut(&egui::ViewportId::ROOT)
-            .unwrap()
-            .native_pixels_per_point = Some(2.0);
         let mut clicked = None;
-        let output = ctx.run(input, |ctx| {
+        let output = ctx.run(retina_input(1080.0, events), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_header(
                     ui,
@@ -208,13 +468,9 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
     frame(vec![]);
     let (output, _) = frame(vec![]);
     let text_pos = |needle: &str| {
-        output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(text) if text.galley.text() == needle => Some(text.pos),
-                _ => None,
-            })
+        painted_text(&output)
+            .find(|text| text.galley.text() == needle)
+            .map(|text| text.pos)
             .unwrap_or_else(|| panic!("missing painted text: {needle}"))
     };
     assert!(text_pos("1.42 MB/s").y < text_pos("184 KB/s").y);

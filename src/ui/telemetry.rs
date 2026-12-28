@@ -1,5 +1,5 @@
 use super::{i18n::*, theme::*};
-use crate::model::{FilterTab, Lang, Snapshot, ThemeId};
+use crate::model::{FilterTab, InterfaceBadge, Lang, Snapshot, ThemeId};
 use eframe::egui::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Debug, Default)]
@@ -50,22 +50,54 @@ pub struct HeaderActions {
 pub fn render_header(ui: &mut Ui, p: &Palette, snapshot: &Snapshot, show_apple_system: bool, lang: Lang, theme: ThemeId, paused: bool, deep_scan: bool) -> HeaderActions {
     let l = labels(lang);
     let mut actions = HeaderActions { show_apple_system, lang, theme, paused, deep_scan_clicked: false };
-    ui.horizontal_wrapped(|ui| {
+    let left = |ui: &mut Ui| {
         ui.label(RichText::new("◈").color(p.cyan));
         ui.label(RichText::new("MACPULSE").strong());
         ui.label(RichText::new("v0.1").color(p.dim));
+        ui.add_space(10.0 - ui.spacing().item_spacing.x);
         let apple = if show_apple_system { l.apple_shown } else { l.apple_hidden };
-        actions.show_apple_system ^= ui.button(format!("[S] {apple} {}", snapshot.telemetry.hidden_apple_count)).clicked();
-        for (choice, name) in [(Lang::Ru, "RU"), (Lang::En, "EN")] {
-            ui.selectable_value(&mut actions.lang, choice, name);
-        }
-        for (choice, name) in [(ThemeId::Tokyo, "Tokyo"), (ThemeId::Gruvbox, "Gruvbox"), (ThemeId::Mono, "Mono")] {
-            ui.selectable_value(&mut actions.theme, choice, name);
-        }
-        actions.paused ^= ui.button(if paused { l.resume } else { l.pause }).clicked();
-        let (text, color) = if deep_scan { (l.deep_active, p.green) } else { (l.deep_scan, p.amber) };
-        actions.deep_scan_clicked = ui.add(Button::new(RichText::new(text).size(11.0).color(color).strong()).fill(color.gamma_multiply(0.12)).stroke(Stroke::new(1.0, color))).clicked();
-    });
+        let pill = Button::new(format!("[S] {apple} {}", snapshot.telemetry.hidden_apple_count))
+            .corner_radius(10).wrap_mode(TextWrapMode::Extend);
+        actions.show_apple_system ^= ui.add(pill).clicked();
+    };
+    let right = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+        // Right-to-left placement keeps Deep Scan flush with the right edge.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (text, color) = if deep_scan { (l.deep_active, p.green) } else { (l.deep_scan, p.amber) };
+            let scan = Button::new(RichText::new(text).size(11.0).color(color).strong())
+                .fill(color.gamma_multiply(0.12)).stroke(Stroke::new(1.0, color));
+            actions.deep_scan_clicked = ui.add(scan).clicked();
+            actions.paused ^= ui.button(if paused { l.resume } else { l.pause }).clicked();
+        });
+        let segments = Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border))
+            .corner_radius(5).inner_margin(Margin::symmetric(3, 2));
+        segments.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (choice, name) in [(ThemeId::Mono, "Mono"), (ThemeId::Gruvbox, "Gruvbox"), (ThemeId::Tokyo, "Tokyo")] {
+                ui.selectable_value(&mut actions.theme, choice, name);
+            }
+        });
+        segments.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (choice, name) in [(Lang::En, "EN"), (Lang::Ru, "RU")] {
+                ui.selectable_value(&mut actions.lang, choice, name);
+            }
+        });
+    };
+    let row_height = 26.0;
+    if ui.available_width() >= 920.0 {
+        containers::Sides::new().height(row_height).spacing(10.0).show(ui, left, right);
+    } else {
+        ui.horizontal_wrapped(left);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), row_height),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            right,
+        );
+    }
     ui.separator();
     actions
 }
@@ -82,19 +114,18 @@ pub fn render_telemetry_strip(ui: &mut Ui, p: &Palette, lang: Lang, snapshot: &S
     let l = labels(lang);
     let t = &snapshot.telemetry;
     let left = |ui: &mut Ui| btop_panel(ui, p, "1", l.net_title, if deep_scan { l.root_mode } else { l.user_mode }, false, |ui| {
-        ui.set_min_height(88.0);
-        split(ui, 280.0, (ui.available_width() - 160.0).max(0.0), |ui| chart(ui, p, history), |ui| {
+        ui.set_min_height(96.0);
+        split(ui, 345.0, (ui.available_width() - 225.0).max(120.0), |ui| chart(ui, p, history), |ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
             stat(ui, p, "▼ RX", &fmt_rate(t.rx_kbps), p.cyan);
             stat(ui, p, "▲ TX", &fmt_rate(t.tx_kbps), p.purple);
             stat(ui, p, l.session, &format!("↓ {} · ↑ {}", fmt_bytes(history.session_rx_bytes), fmt_bytes(history.session_tx_bytes)), p.text);
-            ui.horizontal_wrapped(|ui| for iface in &t.interfaces {
-                let color = if iface.name.starts_with("en") { p.cyan } else if iface.name.starts_with("utun") { p.purple } else { continue };
-                Frame::new().fill(color.gamma_multiply(0.08)).stroke(Stroke::new(1.0, color.gamma_multiply(0.45))).corner_radius(3).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| ui.label(RichText::new(&iface.name).color(color).size(9.5)));
-            });
+            interface_chips(ui, p, &t.interfaces);
         });
     });
     let right = |ui: &mut Ui| btop_panel(ui, p, "2", l.hygiene_title, l.hygiene_sub, false, |ui| {
-        ui.set_min_height(88.0);
+        ui.set_min_height(96.0);
         split(ui, 280.0, (ui.available_width() - 146.0).max(0.0), |ui| {
             let cpu = positive(t.non_system_cpu_percent);
             let ram = positive(t.non_system_ram_mb) / 1024.0;
@@ -128,6 +159,56 @@ pub fn render_telemetry_strip(ui: &mut Ui, p: &Palette, lang: Lang, snapshot: &S
     ui.add_space(8.0);
     split(ui, 680.0, (ui.available_width() - 10.0) * (1.15 / 2.15), left, right)
 }
+fn interface_chips(ui: &mut Ui, p: &Palette, interfaces: &[InterfaceBadge]) {
+    let mut seen = HashSet::new();
+    let mut chips = [("", p.dim); 6];
+    for (prefix, color) in [("en", p.cyan), ("utun", p.purple)] {
+        for name in interfaces.iter().map(|iface| iface.name.as_str()) {
+            if name.starts_with(prefix)
+                && seen.insert(name)
+                && let Some(chip) = chips.get_mut(seen.len() - 1)
+            {
+                *chip = (name, color);
+            }
+        }
+    }
+
+    if seen.is_empty() {
+        return;
+    }
+    let visible = if seen.len() > chips.len() {
+        chips.len() - 1
+    } else {
+        seen.len()
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (name, color) in chips.into_iter().take(visible) {
+            paint_chip(ui, name.into(), color);
+        }
+        if seen.len() > visible {
+            paint_chip(ui, format!("+{}", seen.len() - visible), p.dim);
+        }
+    });
+}
+
+fn paint_chip(ui: &mut Ui, text: String, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::monospace(9.5), color);
+    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        3,
+        color.gamma_multiply(0.08),
+        Stroke::new(1.0, color.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    let pos = pos2(rect.left() + 5.0, rect.center().y - galley.size().y / 2.0);
+    painter.galley(pos, galley, color);
+}
+
 #[rustfmt::skip]
 fn split<R>(ui: &mut Ui, breakpoint: f32, width: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui) -> R) -> R {
     if ui.available_width() < breakpoint {

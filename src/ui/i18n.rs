@@ -10,9 +10,9 @@ macro_rules! translations {
     };
 }
 translations! {
-    apple_hidden: "Скрыто системных служб Apple:", "Apple system items hidden:"; apple_shown: "Показано системных служб Apple:", "Apple system items shown:";
+    apple_hidden: "Скрыто Apple:", "Apple hidden:"; apple_shown: "Показано Apple:", "Apple shown:";
     shown: "Показано", "Shown"; refresh: "Обновление", "Refresh"; pause: "Пауза", "Pause"; resume: "Продолжить", "Resume";
-    deep_scan: "🔒 Сканирование (админ)", "🔒 Deep Scan (Admin)"; deep_active: "🔓 Сканирование: вкл.", "🔓 Deep Scan: ON";
+    deep_scan: "◆ Сканирование (админ)", "◆ Deep Scan (Admin)"; deep_active: "● Сканирование: вкл.", "● Deep Scan: ON";
     net_title: "СЕТЬ И ТРАФИК", "NET & TRAFFIC"; session: "Сессия", "Session"; user_mode: "без root (nettop)", "user-space (nettop)"; root_mode: "с правами root", "root access";
     hygiene_title: "НАГРУЗКА И АУДИТ", "NON-SYSTEM & HYGIENE"; hygiene_sub: "Без служб Apple", "Apple noise filtered";
     cpu_non_system: "CPU несистемные", "Non-system CPU"; ram_non_system: "RAM несистемные", "Non-system RAM"; external_ports: "Внешние порты (*)", "External ports (*)"; open: "открыто", "open";
@@ -26,8 +26,8 @@ translations! {
     trusted: "Свой", "Trusted"; new: "Новый / ?", "New / ?"; orphan_badge: "Хвост", "Orphan"; root: "Root-демон", "Root daemon"; apple: "Apple", "Apple"; stopped_badge: "Остановлен", "Stopped";
     binary: "Бинарник", "Binary"; signer: "Подпись", "Signer"; none: "Нет", "None"; not_listening: "Не слушает", "Not listening"; process_traffic: "Трафик процесса", "Process traffic";
     locked_root: "Сокеты и трафик root скрыты", "Root sockets and traffic are hidden"; enable_deep_scan: "Глубокое сканирование", "Deep Scan";
-    unsigned: "Не подписан", "Unsigned"; deep_scan_required: "🔒 Требуется глубокое сканирование", "🔒 Requires Deep Scan";
-    traffic_hidden: "🔒 Скрыт", "🔒 Hidden"; save_note: "Сохранить", "Save";
+    unsigned: "Не подписан", "Unsigned"; deep_scan_required: "Требуется глубокое сканирование", "Requires Deep Scan";
+    traffic_hidden: "Скрыт (root)", "Hidden (root)"; save_note: "Сохранить", "Save";
     stop: "Остановить", "Stop"; remove_autostart: "Убрать автозапуск", "Remove autostart"; login_items: "Объекты входа", "Login Items"; finder: "Finder", "Finder";
     trust: "Пометить «Свой»", "Mark Trusted"; untrust: "Снять пометку «Свой»", "Remove trust";
     confirm_stop: "Остановить выбранный процесс?", "Stop the selected process?";
