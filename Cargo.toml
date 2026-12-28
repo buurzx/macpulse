@@ -1,0 +1,12 @@
+[package]
+name = "macpulse"
+version = "0.1.0"
+edition = "2024"
+description = "Native macOS system auditor & live telemetry dashboard in btop style (Rust + egui)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "__screenshot"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1"
