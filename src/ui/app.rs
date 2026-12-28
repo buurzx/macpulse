@@ -7,7 +7,7 @@ use crate::{
 };
 use eframe::{egui::*, icon_data::IconDataExt};
 #[rustfmt::skip]
-use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
+use std::{collections::HashSet, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
 
 const SCREENSHOT_TIMEOUT_SECS: f64 = 10.0;
 const SCREENSHOT_SETTLE_FRAMES: u8 = 2;
@@ -24,13 +24,13 @@ fn should_request_screenshot(
 }
 
 pub fn step_selection(ids: &[String], current: Option<&str>, delta: isize) -> Option<String> {
-    step_index(ids.iter().map(String::as_str), current, delta).map(|i| ids[i].clone())
+    let current = current.and_then(|id| ids.iter().position(|row| row == id));
+    step_index(ids.len(), current, delta).map(|i| ids[i].clone())
 }
 
-#[rustfmt::skip]
-fn step_index<'a>(mut ids: impl ExactSizeIterator<Item = &'a str>, current: Option<&str>, delta: isize) -> Option<usize> {
-    let last = ids.len().checked_sub(1)?;
-    Some(current.and_then(|id| ids.position(|row| row == id)).map_or(0, |i| i.saturating_add_signed(delta).min(last)))
+fn step_index(len: usize, current: Option<usize>, delta: isize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(current.map_or(0, |i| i.saturating_add_signed(delta).min(last)))
 }
 
 #[rustfmt::skip]
@@ -86,6 +86,7 @@ pub struct MacPulseApp {
     active_filter: FilterTab, search_query: String, focus_search: bool, show_apple_system: bool, paused: bool,
     deep_scan: bool, deep_scan_busy: bool, deep_scan_data: Option<DeepScanData>,
     sort_col: SortColumn, sort_dir: SortDir,
+    expanded_groups: HashSet<String>, selected_group: Option<String>,
     pub selected_id: Option<String>,
     note_draft: String,
     pub pending_confirm: Option<PendingConfirm>,
@@ -112,6 +113,7 @@ impl MacPulseApp {
             host_ram_gb: 0.0, active_filter: FilterTab::All, search_query: String::new(), focus_search: false,
             show_apple_system: false, paused: false, deep_scan: false, deep_scan_busy: false, deep_scan_data: None,
             sort_col: SortColumn::Traffic, sort_dir: SortDir::Desc, selected_id: None, note_draft: String::new(),
+            expanded_groups: HashSet::new(), selected_group: None,
             pending_confirm: None, toast: (String::new(), VerdictTone::Info), background: None, screenshot: None,
             screenshot_settle_frames: 0, screenshot_requested: false,
             base_snapshot: None, applied_theme: None,
@@ -249,14 +251,54 @@ impl MacPulseApp {
             self.merge_deep_scan(); self.history.push_snapshot(&self.snapshot, dt);
         }
     }
-    fn hotkeys(&mut self, ctx: &Context) -> isize {
+    fn render_table(&mut self, ui: &mut Ui, p: &Palette, lang: Lang, delta: isize, disclosure: Option<Key>) {
+        let (entries, hidden) = filter_entries(&self.snapshot, self.show_apple_system, self.active_filter, &self.search_query, self.deep_scan);
+        let build = |expanded: &HashSet<String>| build_table_rows(&entries, expanded, self.sort_col, self.sort_dir, self.deep_scan);
+        let mut rows = build(&self.expanded_groups);
+        // The header and its primary PID share an Inspector ID, not a row position.
+        let current = self.selected_group.as_ref().and_then(|key| rows.iter().position(|row|
+            matches!(row, TableRow::Group(group) if &group.key == key)))
+            .or_else(|| rows.iter().rposition(|row| Some(row.entry().id.as_str()) == self.selected_id.as_deref()));
+        let mut selected = step_index(rows.len(), current, delta);
+        let mut changed = false;
+        if let Some(i) = selected {
+            match (disclosure, &rows[i]) {
+                (Some(Key::ArrowRight), TableRow::Group(group)) if !group.expanded => {
+                    changed = self.expanded_groups.insert(group.key.clone());
+                }
+                (Some(Key::ArrowLeft), TableRow::Group(group)) if group.expanded => {
+                    changed = self.expanded_groups.remove(&group.key);
+                }
+                (Some(Key::ArrowLeft), TableRow::Child { group_key, .. }) => {
+                    selected = rows[..i].iter().rposition(|row| matches!(row, TableRow::Group(_)));
+                    changed = self.expanded_groups.remove(group_key.as_ref());
+                }
+                _ => {}
+            }
+        }
+        // Toggling only changes rows after the selected header.
+        if changed { rows = build(&self.expanded_groups); }
+        let outcome = render_table_rows(ui, p, lang, &rows, selected, self.deep_scan, self.sort_col, self.sort_dir, hidden, delta != 0 || changed);
+        self.selected_group = outcome.selected_group;
+        if let Some(key) = outcome.toggled_group {
+            if !self.expanded_groups.remove(&key) { self.expanded_groups.insert(key); }
+            ui.ctx().request_repaint();
+        }
+        if self.selected_id != outcome.selected_id {
+            self.select(outcome.selected_id);
+            ui.ctx().request_repaint();
+        }
+        (self.sort_col, self.sort_dir) = (outcome.sort_col, outcome.sort_dir);
+        self.show_apple_system |= outcome.reveal_apple_clicked;
+    }
+    fn hotkeys(&mut self, ctx: &Context) -> (isize, Option<Key>) {
         let focus = ctx.memory(|m| m.focused());
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         if key(Key::Escape) {
             if self.pending_confirm.take().is_none() && focus == Some(Id::new(SEARCH_ID)) { ctx.memory_mut(|m| m.surrender_focus(Id::new(SEARCH_ID))); }
-            return 0;
+            return (0, None);
         }
-        if focus.is_some_and(|id| TextEdit::load_state(ctx, id).is_some()) { return 0; }
+        if focus.is_some_and(|id| id == Id::new(SEARCH_ID) || TextEdit::load_state(ctx, id).is_some()) { return (0, None); }
         if key(Key::Slash) { self.focus_search = true; }
         if key(Key::K) { self.apply_inspector_event(InspectorEvent::RequestConfirm(ActionKind::StopProcess)); }
         if key(Key::A) { self.apply_inspector_event(InspectorEvent::RequestConfirm(ActionKind::RemoveAutostart)); }
@@ -265,13 +307,55 @@ impl MacPulseApp {
         if key(Key::S) { self.show_apple_system ^= true; }
         if key(Key::R) { self.refresh(); self.status("Запрошено обновление", "Refresh requested"); }
         if key(Key::L) { self.toggle_lang(); }
-        isize::from(key(Key::ArrowDown)) - isize::from(key(Key::ArrowUp))
+        let delta = isize::from(key(Key::ArrowDown)) - isize::from(key(Key::ArrowUp));
+        let disclosure = [Key::ArrowRight, Key::ArrowLeft].into_iter().find(|&arrow| key(arrow));
+        (delta, disclosure)
     }
 }
 
 #[cfg(test)]
 #[path = "../../tests/support/app_regressions.rs"]
 mod regressions;
+
+#[cfg(test)]
+#[test]
+#[rustfmt::skip]
+fn group_keyboard_navigation_selects_visible_rows_and_respects_text_focus() {
+    let entries = [("a", "orca", 1), ("b", "orca", 2), ("c", "orbstack", 3)].map(|(id, name, pid)|
+        AuditEntry { id: id.into(), name: name.into(), pid: Some(pid), ..Default::default() });
+    let mut app = MacPulseApp::for_test(Snapshot { entries: entries.into(), ..Default::default() },
+        AppState::default(), PathBuf::new(), PathBuf::new());
+    let ctx = Context::default();
+    let p = Palette::for_theme(ThemeId::Tokyo);
+    for (key, focus_search, expected, expanded, header) in [
+        (None, false, "a", false, true),
+        (Some(Key::ArrowDown), false, "c", false, false),
+        (Some(Key::ArrowUp), false, "a", false, true),
+        (None, true, "a", false, true),
+        (Some(Key::ArrowRight), true, "a", false, true),
+        (Some(Key::Escape), false, "a", false, true),
+        (Some(Key::ArrowRight), false, "a", true, true),
+        (Some(Key::ArrowLeft), false, "a", false, true),
+        (Some(Key::ArrowRight), false, "a", true, true),
+        (Some(Key::ArrowDown), false, "a", true, false),
+        (Some(Key::ArrowDown), false, "b", true, false),
+        (Some(Key::ArrowLeft), false, "a", false, true),
+    ] {
+        let events = key.into_iter().map(|key| Event::Key { key, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::NONE }).collect();
+        let _ = ctx.run(RawInput { events, ..Default::default() }, |ctx| {
+            let (delta, disclosure) = app.hotkeys(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                let edit = ui.add(TextEdit::singleline(&mut app.search_query).id(Id::new(SEARCH_ID)));
+                if focus_search { edit.request_focus(); }
+                app.render_table(ui, &p, Lang::En, delta, disclosure);
+            });
+        });
+        assert_eq!(app.selected_id.as_deref(), Some(expected), "{key:?}");
+        assert_eq!(!app.expanded_groups.is_empty(), expanded, "{key:?}");
+        assert_eq!(app.selected_group.is_some(), header, "{key:?}");
+    }
+}
 #[rustfmt::skip]
 impl eframe::App for MacPulseApp {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -286,7 +370,8 @@ impl eframe::App for MacPulseApp {
             self.screenshot = None;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        let (delta, theme) = (self.hotkeys(ctx), self.state.theme);
+        let (delta, disclosure) = self.hotkeys(ctx);
+        let theme = self.state.theme;
         if self.applied_theme != Some(theme) { apply_theme(ctx, theme); self.applied_theme = Some(theme); }
         let (p, lang) = (Palette::for_theme(theme), self.state.lang);
         let l = labels(lang);
@@ -324,18 +409,10 @@ impl eframe::App for MacPulseApp {
             let (left, height) = ((ui.available_width() - 10.0) * 0.6, ui.available_height());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                let outcome = ui.vertical(|ui| {
+                ui.vertical(|ui| {
                     ui.set_width(left); ui.set_height(height);
-                    let (entries, hidden) = filtered_entries(&self.snapshot, self.show_apple_system, self.active_filter, &self.search_query, self.deep_scan, self.sort_col, self.sort_dir);
-                    let next = step_index(entries.iter().map(|e| e.id.as_str()), self.selected_id.as_deref(), delta).map(|i| entries[i].id.as_str());
-                    render_process_table(ui, &p, lang, &entries, next, self.deep_scan, self.sort_col, self.sort_dir, hidden, delta != 0)
-                }).inner;
-                if self.selected_id != outcome.selected_id {
-                    self.select(outcome.selected_id);
-                    ctx.request_repaint();
-                }
-                (self.sort_col, self.sort_dir) = (outcome.sort_col, outcome.sort_dir);
-                self.show_apple_system |= outcome.reveal_apple_clicked;
+                    self.render_table(ui, &p, lang, delta, disclosure);
+                });
                 let entry = self.selected_id.as_deref().and_then(|id| self.snapshot.entries.iter().find(|e| e.id == id));
                 let note = entry.and_then(|e| self.note(e));
                 let trusted = note.is_some();

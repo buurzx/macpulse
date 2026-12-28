@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
 use macpulse::{
     model::{
@@ -308,6 +310,7 @@ fn locked_root_row_uses_text_for_network_and_traffic() {
                     &p,
                     Lang::En,
                     &[&root],
+                    &HashSet::new(),
                     None,
                     false,
                     SortColumn::Traffic,
@@ -369,6 +372,7 @@ fn retina_filter_bar_and_table_dispatch_interactions() {
                         &p,
                         lang,
                         &[&a, &b],
+                        &HashSet::new(),
                         selected.as_deref(),
                         false,
                         sort.0,
@@ -425,5 +429,252 @@ fn retina_filter_bar_and_table_dispatch_interactions() {
         assert_eq!(selected.as_deref(), Some("Beta"));
         assert_eq!(sort, (SortColumn::Cpu, SortDir::Asc));
         assert!(reveal);
+    }
+}
+
+fn duplicate_processes() -> [AuditEntry; 4] {
+    let mut duplicates =
+        [("a", 10412, 1.0), ("b", 10413, 2.0), ("c", 10414, 3.0)].map(|(id, pid, cpu)| {
+            AuditEntry {
+                name: "worker-runtime".into(),
+                binary: "/opt/bin/worker-runtime".into(),
+                user: "alex".into(),
+                pid: Some(pid),
+                rx_kbps: cpu * 10.0,
+                tx_kbps: cpu,
+                cpu_percent: cpu,
+                ram_mb: cpu * 10.0,
+                ..entry(id, TrustStatus::New)
+            }
+        });
+    duplicates[0].ports.push(ListeningPort {
+        port: 6768,
+        ..port()
+    });
+    duplicates[0].tx_kbps = f64::NAN;
+    duplicates[1].interfaces = vec!["en0".into()];
+    duplicates[2].interfaces = vec![String::new()];
+    duplicates[2].ports.push(ListeningPort {
+        addr: "127.0.0.1".into(),
+        port: 9000,
+        external: false,
+    });
+    let [a, b, c] = duplicates;
+    let other = AuditEntry {
+        rx_kbps: 40.0,
+        cpu_percent: 4.0,
+        ram_mb: 40.0,
+        ..entry("orbstack", TrustStatus::Ok)
+    };
+    [a, b, c, other]
+}
+
+#[test]
+fn duplicates_sort_by_aggregate_and_expand_in_member_order() {
+    let [a, b, c, other] = duplicate_processes();
+    let entries = [&other, &a, &c, &b];
+    let mut expanded = HashSet::new();
+    for column in [SortColumn::Traffic, SortColumn::Cpu, SortColumn::Ram] {
+        let rows = build_table_rows(&entries, &expanded, column, SortDir::Desc, false);
+        let [TableRow::Group(group), TableRow::Single(single)] = rows.as_slice() else {
+            panic!("expected aggregate to outrank orbstack, got {rows:?}");
+        };
+        assert_eq!(single.id, "orbstack");
+        assert_eq!(group.primary.id, "c");
+        assert_eq!(group.count, 3);
+        assert!(!group.expanded);
+        assert_eq!((group.ram_mb, group.cpu_percent), (60.0, 6.0));
+        assert_eq!((group.rx_kbps, group.tx_kbps), (60.0, 5.0));
+        let port = group.representative_port.unwrap();
+        assert_eq!(
+            (port.addr.as_str(), port.port, port.external),
+            ("*", 6768, true)
+        );
+        assert_eq!(group.representative_interface, Some("en0"));
+    }
+
+    let rows = build_table_rows(&entries, &expanded, SortColumn::Ram, SortDir::Desc, false);
+    let TableRow::Group(group) = &rows[0] else {
+        panic!("missing group");
+    };
+    let key = group.key.clone();
+    expanded.insert(key.clone());
+    let rows = build_table_rows(
+        &[&b, &a, &other, &c],
+        &expanded,
+        SortColumn::Ram,
+        SortDir::Asc,
+        false,
+    );
+    let [
+        TableRow::Single(single),
+        TableRow::Group(group),
+        children @ ..,
+    ] = rows.as_slice()
+    else {
+        panic!("expected ascending aggregate ordering, got {rows:?}");
+    };
+    assert_eq!(single.id, "orbstack");
+    assert_eq!(group.primary.id, "a");
+    assert!(group.expanded);
+    assert_eq!(group.key, key);
+    let ids: Vec<_> = children
+        .iter()
+        .map(|child| match child {
+            TableRow::Child { entry, group_key } if group_key.as_ref() == key => entry.id.as_str(),
+            _ => panic!("expected a child of {key}"),
+        })
+        .collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+}
+
+#[test]
+fn grouping_isolates_users_apple_stopped_and_running_orphans() {
+    let [a, mut b, _, _] = duplicate_processes();
+    let differences: [fn(&mut AuditEntry); 5] = [
+        |e| e.user = "root".into(),
+        |e| e.is_apple_system = true,
+        |e| e.pid = None,
+        |e| e.trust = TrustStatus::Orphan,
+        |e| e.binary = "/other/worker-runtime".into(),
+    ];
+    for change in differences {
+        let mut candidate = b.clone();
+        change(&mut candidate);
+        let rows = build_table_rows(
+            &[&candidate, &a],
+            &HashSet::new(),
+            SortColumn::Cpu,
+            SortDir::Asc,
+            false,
+        );
+        assert!(matches!(
+            rows.as_slice(),
+            [TableRow::Single(_), TableRow::Single(_)]
+        ));
+    }
+    let mut a = a;
+    a.trust = TrustStatus::Orphan;
+    b.trust = TrustStatus::Orphan;
+    let rows = build_table_rows(
+        &[&a, &b],
+        &HashSet::new(),
+        SortColumn::Name,
+        SortDir::Desc,
+        false,
+    );
+    assert!(matches!(
+        rows.as_slice(),
+        [TableRow::Single(_), TableRow::Single(_)]
+    ));
+}
+
+#[test]
+fn name_fallback_root_lock_and_ties_are_stable() {
+    let [mut a, mut b, c, _] = duplicate_processes();
+    for member in [&mut a, &mut b] {
+        member.binary.clear();
+        member.user = "root".into();
+    }
+    a.ports.clear();
+    b.ports.push(ListeningPort {
+        addr: "127.0.0.1".into(),
+        port: 9001,
+        external: false,
+    });
+    for deep_scan in [false, true] {
+        let rows = build_table_rows(
+            &[&b, &c, &a],
+            &HashSet::new(),
+            SortColumn::Name,
+            SortDir::Desc,
+            deep_scan,
+        );
+        let [TableRow::Group(group), TableRow::Single(single)] = rows.as_slice() else {
+            panic!("expected same-name fallback group and separate binary, got {rows:?}");
+        };
+        assert_eq!(group.primary.id, "a");
+        assert_eq!(group.locked, !deep_scan);
+        assert_eq!(group.representative_port.unwrap().port, 9001);
+        assert_eq!(single.id, "c");
+    }
+}
+
+#[test]
+fn group_header_toggles_and_child_click_selects_exact_pid_at_retina_scale() {
+    for lang in [Lang::En, Lang::Ru] {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeId::Tokyo);
+        let processes = duplicate_processes();
+        let entries = processes.each_ref();
+        let frame = |events, expanded: &HashSet<String>| {
+            let mut outcome = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(2.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outcome = Some(render_process_table(
+                        ui,
+                        &p,
+                        lang,
+                        &entries,
+                        expanded,
+                        Some("orbstack"),
+                        false,
+                        SortColumn::Cpu,
+                        SortDir::Desc,
+                        0,
+                        false,
+                    ));
+                });
+            });
+            (output, outcome.unwrap())
+        };
+        let click = |pos, expanded: &HashSet<String>| {
+            let input = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = frame(input(true), expanded);
+            frame(input(false), expanded).1
+        };
+        let mut expanded = HashSet::new();
+        let (collapsed, _) = frame(vec![], &expanded);
+        assert_eq!(collapsed.pixels_per_point, 2.0);
+        let chevron = painted_center(&collapsed, "▸");
+        let name = painted_center(&collapsed, "worker-runtime");
+        assert!(chevron.x < name.x && name.x < painted_center(&collapsed, "×3").x);
+        let result = click(painted_center(&collapsed, "*:6768"), &expanded);
+        let rows = build_table_rows(&entries, &expanded, SortColumn::Cpu, SortDir::Desc, false);
+        let TableRow::Group(group) = &rows[0] else {
+            panic!("missing group");
+        };
+        assert_eq!(result.selected_id.as_deref(), Some("c"));
+        assert_eq!(result.toggled_group.as_deref(), Some(group.key.as_str()));
+        expanded.insert(group.key.clone());
+        let (open, _) = frame(vec![], &expanded);
+        let child = painted_center(&open, "└ PID 10412");
+        assert!(child.y > painted_center(&open, "▾").y);
+        let result = click(child, &expanded);
+        assert_eq!(result.selected_id.as_deref(), Some("a"));
+        assert_eq!(result.toggled_group, None);
+        let result = click(painted_center(&open, "▾"), &expanded);
+        assert_eq!(result.selected_id.as_deref(), Some("c"));
+        assert_eq!(result.toggled_group.as_deref(), Some(group.key.as_str()));
     }
 }

@@ -1,7 +1,12 @@
 use super::{i18n::*, telemetry::HygieneCounts, theme::*};
-use crate::model::{AuditEntry, FilterTab, Lang, Snapshot, SourceTag, TrustStatus};
+use crate::model::{AuditEntry, FilterTab, Lang, ListeningPort, Snapshot, SourceTag, TrustStatus};
 use eframe::egui::*;
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
@@ -77,6 +82,15 @@ pub fn filtered_entries<'a>(
     snapshot: &'a Snapshot, show_apple_system: bool, filter: FilterTab, query: &str,
     deep_scan: bool, sort_col: SortColumn, sort_dir: SortDir,
 ) -> (Vec<&'a AuditEntry>, usize) {
+    let (mut entries, hidden) = filter_entries(snapshot, show_apple_system, filter, query, deep_scan);
+    entries.sort_unstable_by(|a, b| TableRow::Single(a).compare(&TableRow::Single(b), sort_col, sort_dir));
+    (entries, hidden)
+}
+
+#[rustfmt::skip]
+pub(super) fn filter_entries<'a>(
+    snapshot: &'a Snapshot, show_apple_system: bool, filter: FilterTab, query: &str, deep_scan: bool,
+) -> (Vec<&'a AuditEntry>, usize) {
     let query = lowercase(query.trim());
     let mut visible = Vec::new();
     let mut hidden = 0;
@@ -86,17 +100,123 @@ pub fn filtered_entries<'a>(
             || !matches_lowercase_query(entry, &query) { continue; }
         if is_hidden { hidden += 1; } else { visible.push(entry); }
     }
-    let traffic = |e: &AuditEntry| non_nan(e.rx_kbps + e.tx_kbps);
-    visible.sort_unstable_by(|a, b| b.pid.is_some().cmp(&a.pid.is_some()).then_with(|| {
-        let cmp = match sort_col {
-            SortColumn::Traffic => traffic(a).total_cmp(&traffic(b)),
-            SortColumn::Cpu => non_nan(a.cpu_percent).total_cmp(&non_nan(b.cpu_percent)),
-            SortColumn::Ram => non_nan(a.ram_mb).total_cmp(&non_nan(b.ram_mb)),
-            SortColumn::Name => a.name.cmp(&b.name),
-        };
-        if sort_dir == SortDir::Desc { cmp.reverse() } else { cmp }
-    }).then_with(|| a.id.cmp(&b.id)));
     (visible, hidden)
+}
+
+#[derive(Debug)]
+pub struct ProcessGroup<'a> {
+    pub key: String,
+    pub primary: &'a AuditEntry,
+    pub count: usize,
+    pub expanded: bool,
+    pub rx_kbps: f64,
+    pub tx_kbps: f64,
+    pub cpu_percent: f64,
+    pub ram_mb: f64,
+    pub representative_port: Option<&'a ListeningPort>,
+    pub representative_interface: Option<&'a str>,
+    pub locked: bool,
+}
+
+#[derive(Debug)]
+#[rustfmt::skip]
+pub enum TableRow<'a> {
+    Single(&'a AuditEntry),
+    Group(ProcessGroup<'a>),
+    Child { entry: &'a AuditEntry, group_key: Arc<str> },
+}
+
+#[rustfmt::skip]
+impl<'a> TableRow<'a> {
+    pub fn entry(&self) -> &'a AuditEntry {
+        match self { Self::Single(entry) | Self::Child { entry, .. } => entry, Self::Group(group) => group.primary }
+    }
+
+    pub(super) fn is_child(&self) -> bool { matches!(self, Self::Child { .. }) }
+
+    fn metrics(&self) -> [f64; 4] {
+        if let Self::Group(g) = self { [g.rx_kbps, g.tx_kbps, g.cpu_percent, g.ram_mb] }
+        else { let e = self.entry(); [e.rx_kbps, e.tx_kbps, e.cpu_percent, e.ram_mb] }
+    }
+
+    fn compare(&self, other: &Self, col: SortColumn, dir: SortDir) -> Ordering {
+        let (a, b) = (self.entry(), other.entry());
+        let value = |row: &Self| {
+            let [rx, tx, cpu, ram] = row.metrics();
+            non_nan(match col { SortColumn::Traffic => rx + tx, SortColumn::Cpu => cpu, _ => ram })
+        };
+        b.pid.is_some().cmp(&a.pid.is_some()).then_with(|| {
+            let cmp = if col == SortColumn::Name { a.name.cmp(&b.name) } else { value(self).total_cmp(&value(other)) };
+            if dir == SortDir::Desc { cmp.reverse() } else { cmp }
+        }).then_with(|| a.id.cmp(&b.id))
+    }
+}
+
+#[rustfmt::skip]
+pub fn build_table_rows<'a>(
+    entries: &[&'a AuditEntry], expanded_groups: &HashSet<String>,
+    sort_col: SortColumn, sort_dir: SortDir, deep_scan: bool,
+) -> Vec<TableRow<'a>> {
+    let mut groups = HashMap::new();
+    let mut top = Vec::new();
+    for &entry in entries {
+        if entry.pid.is_none() || entry.trust == TrustStatus::Orphan {
+            top.push((TableRow::Single(entry), Vec::new()));
+            continue;
+        }
+        let identity = if entry.binary.is_empty() { &entry.name } else { &entry.binary };
+        match groups.entry((identity, &entry.user, entry.is_apple_system)) {
+            Entry::Vacant(slot) => { slot.insert((entry, Vec::new())); }
+            Entry::Occupied(mut slot) => {
+                let (first, members) = slot.get_mut();
+                if members.is_empty() { members.push(*first); }
+                members.push(entry);
+            }
+        }
+    }
+    let compare = |a: &TableRow<'_>, b: &TableRow<'_>| a.compare(b, sort_col, sort_dir);
+    let mut child_count = 0;
+    for ((identity, user, apple), (first, mut members)) in groups {
+        if members.is_empty() {
+            top.push((TableRow::Single(first), members));
+            continue;
+        }
+        members.sort_unstable_by(|a, b| compare(&TableRow::Single(a), &TableRow::Single(b)));
+        let Some(&primary) = members.first() else { continue; };
+        // Length-prefix the identity so separators inside paths or names cannot collide.
+        let key = format!("{apple}:{}:{identity}{user}", identity.len());
+        let expanded = expanded_groups.contains(&key);
+        let mut totals = [0.0; 4];
+        for &member in &members {
+            for (total, value) in totals.iter_mut().zip(TableRow::Single(member).metrics()) {
+                *total += non_nan(value);
+            }
+        }
+        let [rx_kbps, tx_kbps, cpu_percent, ram_mb] = totals;
+        let mut ports = members.iter().flat_map(|e| &e.ports);
+        let first_port = ports.next();
+        let representative_port = first_port.filter(|port| port.external)
+            .or_else(|| ports.find(|port| port.external)).or(first_port);
+        let representative_interface = members.iter().flat_map(|e| &e.interfaces)
+            .find(|iface| !iface.is_empty()).map(String::as_str);
+        let group = ProcessGroup { key, primary, count: members.len(), expanded, rx_kbps, tx_kbps, cpu_percent, ram_mb,
+            representative_port, representative_interface, locked: user == "root" && !deep_scan };
+        if expanded { child_count += members.len(); } else { members.clear(); }
+        top.push((TableRow::Group(group), members));
+    }
+    top.sort_unstable_by(|(a, _), (b, _)| compare(a, b));
+    let mut rows = Vec::with_capacity(top.len() + child_count);
+    for (row, members) in top {
+        let group_key = match &row {
+            TableRow::Group(group) if group.expanded => Some(Arc::<str>::from(group.key.as_str())),
+            _ => None,
+        };
+        rows.push(row);
+        if let Some(group_key) = group_key {
+            rows.extend(members.into_iter().map(|entry| TableRow::Child { entry, group_key: Arc::clone(&group_key) }));
+        }
+    }
+    rows
 }
 
 pub(super) const SEARCH_ID: &str = "macpulse-search";
@@ -159,6 +279,8 @@ pub fn render_filter_bar(
 
 pub struct TableOutcome {
     pub selected_id: Option<String>,
+    pub toggled_group: Option<String>,
+    pub(super) selected_group: Option<String>,
     pub sort_col: SortColumn,
     pub sort_dir: SortDir,
     pub reveal_apple_clicked: bool,
@@ -169,7 +291,18 @@ const ROW_HEIGHT: f32 = 27.0;
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
 pub fn render_process_table(
-    ui: &mut Ui, p: &Palette, lang: Lang, entries: &[&AuditEntry], selected_id: Option<&str>,
+    ui: &mut Ui, p: &Palette, lang: Lang, entries: &[&AuditEntry], expanded_groups: &HashSet<String>, selected_id: Option<&str>,
+    deep_scan: bool, sort_col: SortColumn, sort_dir: SortDir, hidden_apple_matches: usize, follow_selection: bool,
+) -> TableOutcome {
+    let rows = build_table_rows(entries, expanded_groups, sort_col, sort_dir, deep_scan);
+    let selected = rows.iter().position(|row| Some(row.entry().id.as_str()) == selected_id);
+    render_table_rows(ui, p, lang, &rows, selected, deep_scan, sort_col, sort_dir, hidden_apple_matches, follow_selection)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[rustfmt::skip]
+pub(super) fn render_table_rows(
+    ui: &mut Ui, p: &Palette, lang: Lang, rows: &[TableRow<'_>], selected: Option<usize>,
     deep_scan: bool, sort_col: SortColumn, sort_dir: SortDir, hidden_apple_matches: usize, follow_selection: bool,
 ) -> TableOutcome {
     let l = labels(lang);
@@ -178,9 +311,9 @@ pub fn render_process_table(
     let by = match sort_col { SortColumn::Name => l.process, SortColumn::Traffic => l.traffic, SortColumn::Cpu => l.cpu, SortColumn::Ram => l.ram };
     let arrow = if sort_dir == SortDir::Desc { '↓' } else { '↑' };
     let subtitle = format!("{}: {by} {arrow}", l.sort);
-    let mut selected = selected_id.filter(|id| entries.iter().any(|e| e.id == *id))
-        .or_else(|| entries.first().map(|e| e.id.as_str()));
-    let mut outcome = TableOutcome { selected_id: None, sort_col, sort_dir, reveal_apple_clicked: false };
+    let mut selected = selected.or_else(|| (!rows.is_empty()).then_some(0));
+    let mut outcome = TableOutcome { selected_id: None, selected_group: None, toggled_group: None,
+        sort_col, sort_dir, reveal_apple_clicked: false };
     btop_panel(ui, p, "3", l.table_title, &subtitle, true, |ui| {
         let scroll = &mut ui.spacing_mut().scroll;
         scroll.floating = true;
@@ -203,16 +336,25 @@ pub fn render_process_table(
         ui.spacing_mut().item_spacing.y = 0.0;
         let hint_height = if hidden_apple_matches > 0 { 32.0 } else { 0.0 };
         let height = (ui.available_height() - hint_height).max(0.0);
-        ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
-            if follow_selection && let Some(i) = entries.iter().position(|e| selected == Some(e.id.as_str())) {
+        ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+            if follow_selection && let Some(i) = selected {
                 let pos = ui.next_widget_position() + vec2(0.0, (i as f32 - range.start as f32) * ROW_HEIGHT);
                 ui.scroll_to_rect(Rect::from_min_size(pos, vec2(1.0, ROW_HEIGHT)), None);
             }
-            for entry in &entries[range] {
+            let start = range.start;
+            for (offset, row) in rows[range].iter().enumerate() {
+                let i = start + offset;
                 let (_, r) = ui.allocate_space(vec2(header.width(), ROW_HEIGHT));
-                let response = ui.interact(r, ui.id().with(&entry.id), Sense::click());
-                if response.clicked() { selected = Some(&entry.id); }
-                draw_row(ui.painter(), p, r, entry, lang, deep_scan, selected == Some(entry.id.as_str()), response.hovered());
+                let id = match row {
+                    TableRow::Group(group) => ui.id().with(("group", &group.key)),
+                    _ => ui.id().with(("process", &row.entry().id)),
+                };
+                let response = ui.interact(r, id, Sense::click());
+                if response.clicked() {
+                    selected = Some(i);
+                    if let TableRow::Group(group) = row { outcome.toggled_group = Some(group.key.clone()); }
+                }
+                draw_row(ui.painter(), p, r, row, lang, deep_scan, selected == Some(i), response.hovered());
             }
         });
         if hidden_apple_matches > 0 {
@@ -224,7 +366,10 @@ pub fn render_process_table(
             outcome.reveal_apple_clicked = ui.add(Button::new(RichText::new(message).monospace().size(10.5).color(p.dim)).wrap().frame(false)).clicked();
         }
     });
-    outcome.selected_id = selected.map(str::to_owned);
+    if let Some(row) = selected.and_then(|i| rows.get(i)) {
+        outcome.selected_id = Some(row.entry().id.clone());
+        if let TableRow::Group(group) = row { outcome.selected_group = Some(group.key.clone()); }
+    }
     outcome
 }
 
@@ -267,22 +412,34 @@ fn pill(paint: &Painter, r: Rect, g: std::sync::Arc<Galley>, color: Color32, pad
 
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
-fn draw_row(paint: &Painter, p: &Palette, row: Rect, e: &AuditEntry, lang: Lang, deep_scan: bool, selected: bool, hovered: bool) {
+fn draw_row(paint: &Painter, p: &Palette, row: Rect, item: &TableRow<'_>, lang: Lang, deep_scan: bool, selected: bool, hovered: bool) {
     if selected {
         paint.rect_filled(row, 0, p.sel_bg);
         paint.rect_filled(Rect::from_min_size(row.min, vec2(2.0, row.height())), 0, p.sel_border);
     } else if hovered { paint.rect_filled(row, 0, Color32::from_white_alpha(9)); }
     paint.hline(row.x_range(), row.bottom(), Stroke::new(1.0, Color32::from_white_alpha(9)));
     let [mut name, mut network, traffic, cpu, mut ram] = cells(row);
+    let e = item.entry();
+    let group = if let TableRow::Group(group) = item { Some(group) } else { None };
+    let child = item.is_child();
     let running = e.pid.is_some();
-    let locked = running && e.user == "root" && !deep_scan;
+    let locked = group.map_or(running && e.user == "root" && !deep_scan, |g| g.locked);
+    let [rx, tx, cpu_percent, ram_mb] = item.metrics();
     let fade = |c: Color32| if running { c } else { c.gamma_multiply(0.5) };
     let status = match (e.trust, running) {
         (TrustStatus::Orphan, _) => p.red, (_, false) => p.dim, (TrustStatus::Apple, _) => p.blue,
         (TrustStatus::Ok, _) => p.green, (TrustStatus::New, _) => p.amber,
         (TrustStatus::Root, _) => p.purple, (TrustStatus::Stopped, _) => p.dim,
     };
-    paint.with_clip_rect(name).circle_filled(name.left_center() + vec2(9.5, 0.0), 3.5, fade(status));
+    if let Some(group) = group {
+        text(paint, Rect::from_min_size(name.min, vec2(22.0, name.height())),
+            if group.expanded { "▾" } else { "▸" }, 11.0, p.dim, false);
+        name.min.x += 14.0;
+    }
+    if child { name.min.x += 14.0 + 19.0 + 16.0; } else {
+        paint.with_clip_rect(name).circle_filled(name.left_center() + vec2(9.5, 0.0), 3.5, fade(status));
+        name.min.x += 19.0;
+    }
     let source = if e.trust == TrustStatus::Orphan { Some(SourceTag::Orphan) }
         else if e.is_apple_system { Some(SourceTag::Apple) } else { e.sources.first().copied() };
     let (tag, color) = match source {
@@ -291,41 +448,51 @@ fn draw_row(paint: &Painter, p: &Palette, row: Rect, e: &AuditEntry, lang: Lang,
         Some(SourceTag::Apple) => ("APPLE", p.dim), Some(SourceTag::Cron) => ("CRON", p.dim),
         Some(SourceTag::Orphan) => (if lang == Lang::Ru { "ХВОСТ" } else { "ORPHAN" }, p.red), None => ("", p.dim),
     };
-    name.min.x += 19.0;
     if name.width() > 0.0 {
         let paint = paint.with_clip_rect(name);
-        let tag_g = galley(&paint, tag, 9.0, fade(color), name.width());
-        let tag_width = if tag.is_empty() { 0.0 } else { tag_g.size().x + 14.0 };
-        let g = galley(&paint, &e.name, 11.0, fade(p.text), (name.width() - tag_width - 6.0).min(145.0));
+        let tag_g = (!tag.is_empty() && !child).then(|| galley(&paint, tag, 9.0, fade(color), name.width()));
+        let count = group.map(|g| galley(&paint, format!("×{}", g.count), 9.0, p.dim, name.width()));
+        let badge_width = |g: &Arc<Galley>| g.size().x + 14.0;
+        let reserved = tag_g.as_ref().map_or(0.0, badge_width) + count.as_ref().map_or(0.0, badge_width);
+        let label = if let (true, Some(pid)) = (child, e.pid) { Cow::Owned(format!("└ PID {pid}")) }
+            else { Cow::Borrowed(e.name.as_str()) };
+        let g = galley(&paint, label, 11.0, fade(p.text), (name.width() - reserved - 6.0).min(145.0));
         let size = g.size();
         paint.galley(pos2(name.left(), name.center().y - size.y / 2.0), g, fade(p.text));
-        if !tag.is_empty() {
-            name.min.x += size.x + 6.0;
+        name.min.x += size.x + 6.0;
+        if let Some(count) = count {
+            name.min.x = pill(&paint, name, count, p.dim, 4.0, tint(p.dim, 32), Stroke::NONE).right() + 6.0;
+        }
+        if let Some(tag_g) = tag_g {
             pill(&paint, name, tag_g, fade(color), 4.0, Color32::TRANSPARENT, Stroke::new(1.0, fade(tint(color, 103))));
         }
     }
-    let iface = e.interfaces.first().map_or("—", String::as_str);
-    let (net, color, fill, border) = if locked {
+    let (port, iface) = if let Some(group) = group { (group.representative_port, group.representative_interface) }
+        else { (e.ports.iter().find(|port| port.external).or_else(|| e.ports.first()), e.interfaces.first().map(String::as_str)) };
+    let iface = iface.unwrap_or("—");
+    let hide_traffic = locked && matches!(item, TableRow::Single(_));
+    let root_badge = locked && (hide_traffic || port.is_none());
+    let (net, color, fill, border) = if root_badge {
         (format!("root · {iface}"), p.purple, tint(p.purple, 26), Stroke::new(1.0, tint(p.purple, 103)))
-    } else if let Some(port) = e.ports.iter().find(|port| port.external).or_else(|| e.ports.first()) {
+    } else if let Some(port) = port {
         let color = if port.external { p.amber } else { p.dim };
         (format!("{}:{}", port.addr, port.port), color, tint(color, if port.external { 41 } else { 12 }), Stroke::new(1.0, tint(color, 102)))
     } else { (iface.into(), p.dim, Color32::TRANSPARENT, Stroke::NONE) };
     network = network.shrink2(vec2(6.0, 0.0));
     if network.width() > 10.0 {
         let g = galley(paint, net, 10.0, fade(color), network.width() - 10.0);
-        let badge = pill(paint, network, g, fade(color), 5.0, fade(fill), if locked { Stroke::NONE } else { border });
-        if locked {
+        let badge = pill(paint, network, g, fade(color), 5.0, fade(fill), if root_badge { Stroke::NONE } else { border });
+        if root_badge {
             let b = badge.shrink(0.5);
             let outline = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
             paint.with_clip_rect(network).extend(Shape::dashed_line(&outline, border, 3.0, 2.0));
         }
     }
-    let rate = if locked { "root".into() } else { fmt_compact_rate(e.rx_kbps, e.tx_kbps) };
-    text(paint, traffic, rate, 11.0, fade(if locked { p.purple } else if e.rx_kbps > 200.0 { p.cyan } else { p.text }), true);
-    text(paint, cpu, if running { format!("{:.1}%", positive(e.cpu_percent)) } else { "—".into() }, 11.0,
-        if !running { p.dim } else if e.cpu_percent > 5.0 { p.amber } else { p.green }, true);
-    let mb = if running { positive(e.ram_mb) } else { 0.0 };
+    let rate = if hide_traffic { "root".into() } else { fmt_compact_rate(rx, tx) };
+    text(paint, traffic, rate, 11.0, fade(if locked { p.purple } else if rx > 200.0 { p.cyan } else { p.text }), true);
+    text(paint, cpu, if running { format!("{:.1}%", positive(cpu_percent)) } else { "—".into() }, 11.0,
+        if !running { p.dim } else if cpu_percent > 5.0 { p.amber } else { p.green }, true);
+    let mb = if running { positive(ram_mb) } else { 0.0 };
     if ram.width() >= 65.0 {
         let bar = Rect::from_center_size(ram.right_center() - vec2(20.0, 0.0), vec2(28.0, 4.0));
         paint.rect_filled(bar, 2, fade(Color32::from_white_alpha(20)));
