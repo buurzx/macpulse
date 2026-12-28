@@ -1,4 +1,5 @@
 pub mod dict;
+pub mod store;
 
 use crate::model::{AuditEntry, AutostartKind, EntryKind, Lang, Snapshot, SourceTag, TrustStatus};
 use std::{collections::HashMap, fmt::Write, fs, net::IpAddr, path::Path};
