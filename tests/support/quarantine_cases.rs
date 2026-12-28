@@ -3,8 +3,11 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
 struct Scratch(PathBuf);
 
@@ -14,8 +17,9 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "macpulse-quarantine-{}-{nonce}",
+            "macpulse-quarantine-{}-{nonce}-{seq}",
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
