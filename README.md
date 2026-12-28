@@ -51,7 +51,7 @@ macOS makes it surprisingly hard to answer a simple hygiene question:
 | Capability | What it does |
 | :--- | :--- |
 | **Apple Noise Filter** | Hides 500+ built-in Apple daemons behind one `[S]` toggle so you focus on third-party software. Smart `/` search still tells you when a query matches hidden Apple items. |
-| **Collapsible Process Groups** | Automatically groups multi-process apps (`Chrome Helper ×17`, `orca-runtime ×6`) with summed CPU/RAM/traffic and surfaced port badges — click any group (or press `→` / `←`) to unfold individual PIDs. |
+| **Collapsible Process Groups** | Automatically groups multi-process apps (`Chrome Helper ×12`, `VS Code Helper ×6`) with summed CPU/RAM/traffic and surfaced port badges — click any group (or press `→` / `←`) to unfold individual PIDs. |
 | **4-Layer Live Audit** | Correlates `ps`, `nettop` live Rx/Tx, `lsof` listening ports (`*:port` external binds vs `127.0.0.1`), `utun*` VPN tunnels, `LaunchDaemons` / `LaunchAgents` / `SMAppService` / `crontab`, and `codesign` signatures. |
 | **Smart Interface Chips** | Filters out empty system `utun` noise to show real active interfaces (`en0`, WireGuard/VPN tunnels). Hover for IP, peer, and owning process; click to filter the process table. |
 | **Orphan & Leftover Detector** | Flags `/Library/LaunchDaemons`, `/Library/LaunchAgents`, and `~/Library/LaunchAgents` entries pointing to deleted `.app` bundles or missing binaries. |
