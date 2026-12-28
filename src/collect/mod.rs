@@ -24,7 +24,6 @@ impl Collector {
             self.net.update(counters, dt)
         });
         let mut items = launchd::plists();
-        items.extend(launchd::background_items());
         items.extend(launchd::cron_jobs());
         let status = launchd::launch_status();
         let ps = proc_net::processes();
