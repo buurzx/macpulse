@@ -1,0 +1,389 @@
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+use macpulse::{
+    model::{
+        AuditEntry, AutostartItem, FilterTab, Lang, ListeningPort, Snapshot, ThemeId, TrustStatus,
+    },
+    ui::{table::*, telemetry::HygieneCounts, theme::Palette},
+};
+
+fn entry(id: &str, trust: TrustStatus) -> AuditEntry {
+    AuditEntry {
+        id: id.into(),
+        name: id.into(),
+        trust,
+        pid: Some(1),
+        is_apple_system: trust == TrustStatus::Apple,
+        ..AuditEntry::default()
+    }
+}
+
+fn port() -> ListeningPort {
+    ListeningPort {
+        addr: "*".into(),
+        port: 8080,
+        external: true,
+    }
+}
+
+#[test]
+fn filters_and_counts_respect_apple_visibility_and_deep_scan() {
+    use FilterTab::*;
+    use TrustStatus as T;
+    let mut new = entry("new", T::New);
+    new.ports.push(port());
+    let root = entry("root", T::Root);
+    let mut orphan = entry("orphan", T::Orphan);
+    orphan.autostart.push(AutostartItem::default());
+    let mut apple = entry("apple", T::Apple);
+    apple.ports.push(port());
+    apple.autostart.push(AutostartItem::default());
+    let snapshot = Snapshot {
+        entries: vec![new, root, orphan, apple],
+        ..Snapshot::default()
+    };
+    let tabs = [All, Unknown, Ports, Autostart, Orphan];
+    for (e, locked, unlocked) in [
+        (
+            &snapshot.entries[0],
+            [true, true, true, false, false],
+            [true, true, true, false, false],
+        ),
+        (
+            &snapshot.entries[1],
+            [true, true, false, false, false],
+            [true, false, false, false, false],
+        ),
+        (
+            &snapshot.entries[2],
+            [true, false, false, true, true],
+            [true, false, false, true, true],
+        ),
+        (
+            &snapshot.entries[3],
+            [true, false, true, true, false],
+            [true, false, true, true, false],
+        ),
+    ] {
+        assert_eq!(tabs.map(|tab| matches_filter(e, tab, false)), locked);
+        assert_eq!(tabs.map(|tab| matches_filter(e, tab, true)), unlocked);
+    }
+    for (show, deep_scan, expected) in [
+        (false, false, (3, 2, 1, 1, 1)),
+        (false, true, (3, 1, 1, 1, 1)),
+        (true, false, (4, 2, 2, 2, 1)),
+        (true, true, (4, 1, 2, 2, 1)),
+    ] {
+        let (all, counts) = compute_counts(&snapshot, show, deep_scan);
+        assert_eq!(
+            (
+                all,
+                counts.unknown,
+                counts.ports,
+                counts.autostart,
+                counts.orphan
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn query_matches_every_field_without_case_or_outer_whitespace() {
+    let e = AuditEntry {
+        name: "Сервер Python".into(),
+        binary: "/opt/bin/httpd".into(),
+        user: "Operator".into(),
+        ports: vec![
+            port(),
+            ListeningPort {
+                addr: "[FE80::1]".into(),
+                port: 8443,
+                external: true,
+            },
+        ],
+        interfaces: vec!["utun6".into()],
+        autostart: vec![AutostartItem {
+            label: "dev.web.service".into(),
+            plist_path: Some("/Library/LaunchAgents/server.plist".into()),
+            ..AutostartItem::default()
+        }],
+        ..AuditEntry::default()
+    };
+    for q in [
+        " \t",
+        "  PYTHON\t",
+        "сЕРВЕР",
+        "BIN/HTTPD",
+        "ERATOR",
+        "8080",
+        "*:80",
+        "[fe80::1]:8443",
+        "UtUn6",
+        "WEB.SERVICE",
+        "LAUNCHAGENTS/SERVER.PLIST",
+    ] {
+        assert!(matches_query(&e, q), "expected a match for {q:?}");
+    }
+    for q in ["8081", "utun7", "python operator"] {
+        assert!(!matches_query(&e, q), "unexpected match for {q:?}");
+    }
+}
+
+#[test]
+fn sort_prioritizes_running_then_column_and_stable_id_ties_in_both_directions() {
+    let mut snapshot = Snapshot::default();
+    for (id, name, pid, rx, tx, cpu, ram) in [
+        ("b2", "Gamma", Some(2), 8.0, 5.0, 1.0, 30.0),
+        ("z", "Zulu", None, 100.0, 10.0, 100.0, 100.0),
+        ("c", "Alpha", Some(3), 9.0, 1.0, 3.0, 20.0),
+        ("b1", "Gamma", Some(4), 8.0, 5.0, 1.0, 30.0),
+        ("a", "Beta", Some(1), 2.0, 3.0, 2.0, 10.0),
+        ("y", "Aardvark", None, 0.0, 1.0, 0.0, 0.0),
+    ] {
+        snapshot.entries.push(AuditEntry {
+            id: id.into(),
+            name: name.into(),
+            pid,
+            rx_kbps: rx,
+            tx_kbps: tx,
+            cpu_percent: cpu,
+            ram_mb: ram,
+            ..AuditEntry::default()
+        });
+    }
+    use SortColumn::*;
+    for (column, desc, asc) in [
+        (
+            Traffic,
+            ["b1", "b2", "c", "a", "z", "y"],
+            ["a", "c", "b1", "b2", "y", "z"],
+        ),
+        (
+            Cpu,
+            ["c", "a", "b1", "b2", "z", "y"],
+            ["b1", "b2", "a", "c", "y", "z"],
+        ),
+        (
+            Ram,
+            ["b1", "b2", "c", "a", "z", "y"],
+            ["a", "c", "b1", "b2", "y", "z"],
+        ),
+        (
+            Name,
+            ["b1", "b2", "a", "c", "z", "y"],
+            ["c", "a", "b1", "b2", "y", "z"],
+        ),
+    ] {
+        for (dir, expected) in [(SortDir::Desc, desc), (SortDir::Asc, asc)] {
+            let (rows, hidden) =
+                filtered_entries(&snapshot, false, FilterTab::All, "", false, column, dir);
+            let ids: Vec<_> = rows.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, expected, "{column:?} {dir:?}");
+            assert_eq!(hidden, 0);
+        }
+    }
+}
+
+#[test]
+fn smart_search_counts_hidden_apple_matches_only_when_query_and_filter_match() {
+    let apple = entry("mDNSResponder", TrustStatus::Apple);
+    let mut other = entry("Test mDNSResponder", TrustStatus::New);
+    other.ports.push(port());
+    let empty = Snapshot::default();
+    let snapshot = Snapshot {
+        entries: vec![apple, other],
+        ..Snapshot::default()
+    };
+    for (source, show, filter, query, expected, expected_hidden) in [
+        (&empty, false, FilterTab::All, "mdns", vec![], 0),
+        (&snapshot, false, FilterTab::All, "absent", vec![], 0),
+        (
+            &snapshot,
+            false,
+            FilterTab::All,
+            " mDNSResponder ",
+            vec!["Test mDNSResponder"],
+            1,
+        ),
+        (
+            &snapshot,
+            false,
+            FilterTab::Ports,
+            "mdns",
+            vec!["Test mDNSResponder"],
+            0,
+        ),
+        (
+            &snapshot,
+            false,
+            FilterTab::All,
+            " \t ",
+            vec!["Test mDNSResponder"],
+            0,
+        ),
+        (
+            &snapshot,
+            true,
+            FilterTab::All,
+            "mdns",
+            vec!["Test mDNSResponder", "mDNSResponder"],
+            0,
+        ),
+    ] {
+        let (entries, hidden) = filtered_entries(
+            source,
+            show,
+            filter,
+            query,
+            false,
+            SortColumn::Name,
+            SortDir::Asc,
+        );
+        assert_eq!(hidden, expected_hidden);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn nan_metrics_sort_as_zero_with_id_tie_breaks() {
+    let mut snapshot = Snapshot::default();
+    for (id, value) in [("c", 0.0), ("b", f64::NAN), ("a", 1.0)] {
+        snapshot.entries.push(AuditEntry {
+            cpu_percent: value,
+            ram_mb: value,
+            rx_kbps: value,
+            tx_kbps: value,
+            ..entry(id, TrustStatus::New)
+        });
+    }
+    for column in [SortColumn::Traffic, SortColumn::Cpu, SortColumn::Ram] {
+        for (dir, expected) in [
+            (SortDir::Asc, ["b", "c", "a"]),
+            (SortDir::Desc, ["a", "b", "c"]),
+        ] {
+            let (entries, _) =
+                filtered_entries(&snapshot, true, FilterTab::All, "", false, column, dir);
+            assert_eq!(
+                entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+}
+
+fn painted_center(output: &egui::FullOutput, text: &str) -> Pos2 {
+    output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.pos + shape.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing painted label: {text}"))
+}
+
+#[test]
+fn retina_filter_bar_and_table_dispatch_interactions() {
+    for lang in [Lang::En, Lang::Ru] {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeId::Tokyo);
+        let a = entry("Alpha", TrustStatus::New);
+        let b = entry("Beta", TrustStatus::Ok);
+        let mut query = String::new();
+        let mut filter = FilterTab::All;
+        let mut selected = None;
+        let mut sort = (SortColumn::Traffic, SortDir::Desc);
+        let mut reveal = false;
+        let mut frame = |events, focus| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                events,
+                ..egui::RawInput::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(2.0);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    filter = render_filter_bar(
+                        ui,
+                        &p,
+                        lang,
+                        filter,
+                        2,
+                        HygieneCounts {
+                            unknown: 1,
+                            ..HygieneCounts::default()
+                        },
+                        &mut query,
+                        focus,
+                    );
+                    let outcome = render_process_table(
+                        ui,
+                        &p,
+                        lang,
+                        &[&a, &b],
+                        selected.as_deref(),
+                        false,
+                        sort.0,
+                        sort.1,
+                        1,
+                    );
+                    selected = outcome.selected_id;
+                    sort = (outcome.sort_col, outcome.sort_dir);
+                    reveal |= outcome.reveal_apple_clicked;
+                });
+            })
+        };
+        let painted = frame(vec![], true);
+        assert_eq!(painted.pixels_per_point, 2.0);
+        let _ = frame(vec![Event::Text("mdns".into())], false);
+        let mut click = |pos| {
+            for pressed in [true, false] {
+                let _ = frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    false,
+                );
+            }
+        };
+        click(painted_center(
+            &painted,
+            if lang == Lang::Ru {
+                "Новые / ?"
+            } else {
+                "New / ?"
+            },
+        ));
+        click(painted_center(&painted, "Beta"));
+        click(painted_center(&painted, "CPU"));
+        click(painted_center(&painted, "CPU"));
+        click(painted_center(
+            &painted,
+            if lang == Lang::Ru {
+                "Найдено ещё 1 среди скрытых системных — показать"
+            } else {
+                "1 more matches in hidden Apple system items — show"
+            },
+        ));
+        assert_eq!(query, "mdns");
+        assert_eq!(filter, FilterTab::Unknown);
+        assert_eq!(selected.as_deref(), Some("Beta"));
+        assert_eq!(sort, (SortColumn::Cpu, SortDir::Asc));
+        assert!(reveal);
+    }
+}
