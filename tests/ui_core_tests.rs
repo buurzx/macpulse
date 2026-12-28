@@ -4,9 +4,10 @@ use macpulse::{
     ui::{
         i18n::{fmt_bytes, fmt_compact_rate, fmt_rate, labels},
         telemetry::{
-            HeaderActions, HygieneCounts, TelemetryHistory, render_header, render_telemetry_strip,
+            HeaderActions, HygieneCounts, TelemetryAction, TelemetryHistory, interface_tooltip,
+            render_header, render_telemetry_strip, select_visible_interfaces,
         },
-        theme::{Palette, apply_theme, install_fonts},
+        theme::{Palette, apply_theme, btop_panel, install_fonts},
     },
 };
 
@@ -276,6 +277,7 @@ fn seven_interfaces_keep_the_retina_telemetry_strip_compact() {
                         16.0,
                         false,
                         HygieneCounts::default(),
+                        None,
                     );
                     height = ui.next_widget_position().y - top;
                 });
@@ -317,6 +319,131 @@ fn seven_interfaces_keep_the_retina_telemetry_strip_compact() {
         };
         assert!((net.bottom() - hygiene.bottom()).abs() <= 1.0, "{panels:?}");
     }
+}
+
+fn interface(name: &str, addresses: &[&str], peers: &[&str]) -> InterfaceBadge {
+    InterfaceBadge {
+        name: name.into(),
+        addresses: addresses.iter().map(|&addr| addr.into()).collect(),
+        peers: peers.iter().map(|&peer| peer.into()).collect(),
+    }
+}
+
+fn tunnel_snapshot() -> Snapshot {
+    let mut snapshot = snapshot(0.0, 0.0);
+    snapshot.telemetry.interfaces = vec![
+        interface("utun0", &["fe80::1"], &[]),
+        interface("utun1", &[], &[]),
+        interface("utun6", &["10.8.0.2"], &["10.8.0.1"]),
+        interface("en0", &["192.168.1.10"], &[]),
+    ];
+    snapshot.entries[0].name = "wireguard-go".into();
+    snapshot.entries[0].interfaces = vec!["utun6".into()];
+    snapshot
+}
+
+#[test]
+fn meaningful_interfaces_hide_empty_system_tunnels() {
+    let mut snapshot = tunnel_snapshot();
+    let names = |snapshot: &Snapshot| {
+        select_visible_interfaces(snapshot)
+            .into_iter()
+            .map(|iface| iface.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&snapshot), ["en0", "utun6"]);
+
+    snapshot.telemetry.interfaces.extend([
+        interface("en1", &["169.254.1.2", "127.0.0.1"], &[]),
+        interface("utun6", &[], &[]),
+        interface("utun7", &[], &["10.9.0.1"]),
+        interface("utun8", &[], &[]),
+        interface("lo0", &["10.0.0.1"], &[]),
+    ]);
+    snapshot.entries[0].interfaces.push("utun8".into());
+    assert_eq!(names(&snapshot), ["en0", "utun6", "utun7", "utun8"]);
+}
+
+#[test]
+fn interface_tooltip_shows_address_peer_and_unique_owners_in_both_languages() {
+    let mut snapshot = tunnel_snapshot();
+    snapshot.entries.push(snapshot.entries[0].clone());
+    let tunnel = &snapshot.telemetry.interfaces[2];
+    assert_eq!(
+        interface_tooltip(Lang::En, tunnel, &snapshot, false),
+        "utun6: 10.8.0.2 → 10.8.0.1\nOwner: wireguard-go\nClick to filter table"
+    );
+    assert_eq!(
+        interface_tooltip(Lang::Ru, tunnel, &snapshot, true),
+        "utun6: 10.8.0.2 → 10.8.0.1\nВладелец: wireguard-go\nКлик — сбросить фильтр"
+    );
+    assert_eq!(
+        interface_tooltip(Lang::En, &snapshot.telemetry.interfaces[1], &snapshot, true),
+        "utun1\nClick to clear filter"
+    );
+}
+
+#[test]
+fn clicking_interface_chip_reports_the_interface() {
+    use egui::{Event, Modifiers, PointerButton};
+
+    let ctx = egui::Context::default();
+    let palette = Palette::for_theme(ThemeId::Tokyo);
+    let snapshot = tunnel_snapshot();
+    let history = TelemetryHistory::default();
+    for width in [1148.0, 640.0] {
+        let frame = |events| {
+            let mut action = TelemetryAction::default();
+            let output = ctx.run(retina_input(width, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = render_telemetry_strip(
+                        ui,
+                        &palette,
+                        Lang::En,
+                        &snapshot,
+                        &history,
+                        16.0,
+                        false,
+                        HygieneCounts::default(),
+                        Some("UTUN6"),
+                    );
+                });
+            });
+            assert_eq!(output.pixels_per_point, 2.0);
+            (output, action)
+        };
+        let (output, _) = frame(vec![]);
+        assert!(!painted_text(&output).any(|text| matches!(text.galley.text(), "utun0" | "utun1")));
+        let pos = text_rect(&output, "utun6").center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        assert_eq!(
+            frame(vec![click(false)]).1,
+            TelemetryAction {
+                filter_tab: None,
+                clicked_interface: Some("utun6".into()),
+            }
+        );
+    }
+}
+
+#[test]
+fn panel_legend_does_not_paint_a_decorative_number() {
+    let ctx = egui::Context::default();
+    let p = Palette::for_theme(ThemeId::Tokyo);
+    let output = ctx.run(retina_input(500.0, vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            btop_panel(ui, &p, "1", "NET", "", false, |_| {});
+            btop_panel(ui, &p, "1", "NET", "", false, |ui| ui.set_min_width(200.0));
+        });
+    });
+    assert!(painted_text(&output).any(|text| text.galley.text() == "NET"));
+    assert!(!painted_text(&output).any(|text| text.galley.text() == "[1]"));
 }
 
 #[test]
@@ -437,7 +564,7 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
     let mut history = TelemetryHistory::default();
     history.push_snapshot(&snapshot, 1.0);
     let frame = |events| {
-        let mut clicked = None;
+        let mut clicked = TelemetryAction::default();
         let output = ctx.run(retina_input(1080.0, events), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 render_header(
@@ -459,6 +586,7 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
                     16.0,
                     false,
                     HygieneCounts::default(),
+                    None,
                 );
             });
         });
@@ -490,6 +618,6 @@ fn retina_strip_paints_live_rates_and_routes_all_hygiene_cards() {
             modifiers: Modifiers::NONE,
         };
         frame(vec![Event::PointerMoved(pos), click(true)]);
-        assert_eq!(frame(vec![click(false)]).1, Some(tab));
+        assert_eq!(frame(vec![click(false)]).1.filter_tab, Some(tab));
     }
 }

@@ -311,11 +311,90 @@ impl MacPulseApp {
         let disclosure = [Key::ArrowRight, Key::ArrowLeft].into_iter().find(|&arrow| key(arrow));
         (delta, disclosure)
     }
+
+    fn render_filters(&mut self, ui: &mut Ui, p: &Palette, lang: Lang) {
+        let (all, counts) = compute_counts(&self.snapshot, self.show_apple_system, self.deep_scan);
+        let query = self.search_query.trim();
+        let active_interface = (!query.is_empty()).then_some(query);
+        let telemetry_action = render_telemetry_strip(ui, p, lang, &self.snapshot, &self.history, self.host_ram_gb, self.deep_scan, counts, active_interface);
+        if let Some(tab) = telemetry_action.filter_tab { self.active_filter = tab; }
+        if let Some(iface) = telemetry_action.clicked_interface {
+            if query.eq_ignore_ascii_case(&iface) {
+                self.search_query.clear();
+            } else {
+                self.search_query = iface;
+                self.active_filter = FilterTab::All;
+            }
+        }
+        self.active_filter = render_filter_bar(ui, p, lang, self.active_filter, all, counts, &mut self.search_query, std::mem::take(&mut self.focus_search));
+    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/support/app_regressions.rs"]
 mod regressions;
+
+#[cfg(test)]
+#[test]
+fn interface_click_replaces_search_and_clears_a_matching_query() {
+    let mut snapshot = Snapshot::default();
+    snapshot
+        .telemetry
+        .interfaces
+        .push(crate::model::InterfaceBadge {
+            name: "utun6".into(),
+            addresses: vec!["10.8.0.2".into()],
+            peers: vec![],
+        });
+    let mut app = MacPulseApp::for_test(
+        snapshot,
+        AppState::default(),
+        PathBuf::new(),
+        PathBuf::new(),
+    );
+    let ctx = Context::default();
+    let p = Palette::for_theme(ThemeId::Tokyo);
+    let frame = |app: &mut MacPulseApp, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1148.0, 500.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.render_filters(ui, &p, Lang::En));
+            },
+        )
+    };
+    for (query, tab, expected_query, expected_tab) in [
+        ("other", FilterTab::Ports, "utun6", FilterTab::All),
+        (" UTUN6 ", FilterTab::Ports, "", FilterTab::Ports),
+    ] {
+        app.search_query = query.into();
+        app.active_filter = tab;
+        let output = frame(&mut app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "utun6" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("painted interface chip");
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![Event::PointerMoved(pos), click(true)]);
+        frame(&mut app, vec![click(false)]);
+        assert_eq!(app.search_query, expected_query);
+        assert_eq!(app.active_filter, expected_tab);
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -403,9 +482,7 @@ impl eframe::App for MacPulseApp {
             }
             if header.deep_scan_clicked { self.toggle_deep_scan(); }
             ui.add_space(6.0);
-            let (all, counts) = compute_counts(&self.snapshot, self.show_apple_system, self.deep_scan);
-            if let Some(tab) = render_telemetry_strip(ui, &p, lang, &self.snapshot, &self.history, self.host_ram_gb, self.deep_scan, counts) { self.active_filter = tab; }
-            self.active_filter = render_filter_bar(ui, &p, lang, self.active_filter, all, counts, &mut self.search_query, std::mem::take(&mut self.focus_search));
+            self.render_filters(ui, &p, lang);
             let (left, height) = ((ui.available_width() - 10.0) * 0.6, ui.available_height());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;

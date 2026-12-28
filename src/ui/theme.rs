@@ -68,7 +68,7 @@ pub fn install_fonts(ctx: &Context) {
     ctx.set_fonts(fonts);
 }
 #[rustfmt::skip]
-pub fn btop_panel<R>(ui: &mut Ui, p: &Palette, key: &str, title: &str, subtitle: &str, focused: bool, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn btop_panel<R>(ui: &mut Ui, p: &Palette, _key: &str, title: &str, subtitle: &str, focused: bool, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     let panel = Frame::new().fill(p.panel).corner_radius(6)
         .stroke(Stroke::new(1.0, if focused { p.border_hi } else { p.border }))
         .inner_margin(Margin { top: 12, ..Margin::same(10) }).show(ui, add_contents);
@@ -76,7 +76,6 @@ pub fn btop_panel<R>(ui: &mut Ui, p: &Palette, key: &str, title: &str, subtitle:
     let painter = ui.painter();
     let mut x = rect.left() + 16.0;
     for (text, size, color, right) in [
-        (format!("[{key}]"), 10.5, p.cyan, false),
         (title.into(), 10.5, p.blue, false),
         (subtitle.into(), 10.0, p.dim, true),
     ] {

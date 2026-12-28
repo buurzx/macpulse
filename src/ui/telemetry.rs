@@ -160,20 +160,27 @@ pub struct HygieneCounts {
     pub ports: usize,
     pub autostart: usize,
 }
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TelemetryAction {
+    pub filter_tab: Option<FilterTab>,
+    pub clicked_interface: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
-pub fn render_telemetry_strip(ui: &mut Ui, p: &Palette, lang: Lang, snapshot: &Snapshot, history: &TelemetryHistory, host_ram_gb: f64, deep_scan: bool, counts: HygieneCounts) -> Option<FilterTab> {
+pub fn render_telemetry_strip(ui: &mut Ui, p: &Palette, lang: Lang, snapshot: &Snapshot, history: &TelemetryHistory, host_ram_gb: f64, deep_scan: bool, counts: HygieneCounts, active_interface: Option<&str>) -> TelemetryAction {
     let l = labels(lang);
     let t = &snapshot.telemetry;
+    let mut clicked_interface = None;
     let left = |ui: &mut Ui| btop_panel(ui, p, "1", l.net_title, if deep_scan { l.root_mode } else { l.user_mode }, false, |ui| {
         ui.set_min_height(96.0);
-        split(ui, 345.0, (ui.available_width() - 225.0).max(120.0), |ui| chart(ui, p, history), |ui| {
+        clicked_interface = split(ui, 345.0, (ui.available_width() - 225.0).max(120.0), |ui| chart(ui, p, history), |ui| {
             ui.spacing_mut().interact_size.y = 16.0;
             ui.spacing_mut().item_spacing.y = 2.0;
             stat(ui, p, "▼ RX", &fmt_rate(t.rx_kbps), p.cyan);
             stat(ui, p, "▲ TX", &fmt_rate(t.tx_kbps), p.purple);
             stat(ui, p, l.session, &format!("↓ {} · ↑ {}", fmt_bytes(history.session_rx_bytes), fmt_bytes(history.session_tx_bytes)), p.text);
-            interface_chips(ui, p, &t.interfaces);
+            interface_chips(ui, p, lang, snapshot, active_interface)
         });
     });
     let right = |ui: &mut Ui| btop_panel(ui, p, "2", l.hygiene_title, l.hygiene_sub, false, |ui| {
@@ -209,56 +216,159 @@ pub fn render_telemetry_strip(ui: &mut Ui, p: &Palette, lang: Lang, snapshot: &S
         }).inner)
     });
     ui.add_space(8.0);
-    split(ui, 680.0, (ui.available_width() - 10.0) * (1.15 / 2.15), left, right)
+    let filter_tab = split(ui, 680.0, (ui.available_width() - 10.0) * (1.15 / 2.15), left, right);
+    TelemetryAction { filter_tab, clicked_interface }
 }
-fn interface_chips(ui: &mut Ui, p: &Palette, interfaces: &[InterfaceBadge]) {
-    let mut seen = HashSet::new();
-    let mut chips = [("", p.dim); 6];
-    for (prefix, color) in [("en", p.cyan), ("utun", p.purple)] {
-        for name in interfaces.iter().map(|iface| iface.name.as_str()) {
-            if name.starts_with(prefix)
-                && seen.insert(name)
-                && let Some(chip) = chips.get_mut(seen.len() - 1)
-            {
-                *chip = (name, color);
+
+fn usable_ipv4(addr: &str) -> bool {
+    addr.contains('.') && !addr.starts_with("127.") && !addr.starts_with("169.254.")
+}
+
+fn interface_owners<'a>(snapshot: &'a Snapshot, name: &str) -> impl Iterator<Item = &'a str> {
+    snapshot
+        .entries
+        .iter()
+        .filter(move |entry| entry.interfaces.iter().any(|iface| iface == name))
+        .map(|entry| entry.name.as_str())
+}
+
+pub fn select_visible_interfaces(snapshot: &Snapshot) -> Vec<&InterfaceBadge> {
+    let mut interfaces = Vec::new();
+    let mut has_active = false;
+    for prefix in ["en", "utun"] {
+        for iface in &snapshot.telemetry.interfaces {
+            if !iface.name.starts_with(prefix) {
+                continue;
+            }
+            let active = iface.addresses.iter().any(|addr| usable_ipv4(addr))
+                || !iface.peers.is_empty()
+                || interface_owners(snapshot, &iface.name).next().is_some();
+            if active && !has_active {
+                interfaces.clear();
+                has_active = true;
+            }
+            if active || !has_active {
+                interfaces.push(iface);
             }
         }
     }
+    let mut seen = HashSet::new();
+    interfaces.retain(|iface| seen.insert(iface.name.as_str()));
+    interfaces
+}
 
-    if seen.is_empty() {
-        return;
+pub fn interface_tooltip(
+    lang: Lang,
+    iface: &InterfaceBadge,
+    snapshot: &Snapshot,
+    active: bool,
+) -> String {
+    let mut tooltip = iface.name.clone();
+    if let Some(addr) = iface
+        .addresses
+        .iter()
+        .find(|addr| usable_ipv4(addr))
+        .or_else(|| iface.addresses.first())
+    {
+        tooltip.push_str(": ");
+        tooltip.push_str(addr);
     }
-    let visible = if seen.len() > chips.len() {
-        chips.len() - 1
+    if let Some(peer) = iface.peers.first() {
+        tooltip.push_str(" → ");
+        tooltip.push_str(peer);
+    }
+    let owner_label = match lang {
+        Lang::Ru => "\nВладелец: ",
+        Lang::En => "\nOwner: ",
+    };
+    let mut seen = HashSet::new();
+    for owner in interface_owners(snapshot, &iface.name) {
+        if seen.insert(owner) {
+            tooltip.push_str(if seen.len() == 1 { owner_label } else { ", " });
+            tooltip.push_str(owner);
+        }
+    }
+    tooltip.push_str(match (lang, active) {
+        (Lang::Ru, false) => "\nКлик — фильтр в таблице",
+        (Lang::Ru, true) => "\nКлик — сбросить фильтр",
+        (Lang::En, false) => "\nClick to filter table",
+        (Lang::En, true) => "\nClick to clear filter",
+    });
+    tooltip
+}
+
+fn interface_chips(
+    ui: &mut Ui,
+    p: &Palette,
+    lang: Lang,
+    snapshot: &Snapshot,
+    active_interface: Option<&str>,
+) -> Option<String> {
+    let interfaces = select_visible_interfaces(snapshot);
+    if interfaces.is_empty() {
+        return None;
+    }
+    const MAX_CHIPS: usize = 6;
+    let visible = if interfaces.len() > MAX_CHIPS {
+        MAX_CHIPS - 1
     } else {
-        seen.len()
+        interfaces.len()
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for (name, color) in chips.into_iter().take(visible) {
-            paint_chip(ui, name.into(), color);
+        let mut clicked = None;
+        for iface in &interfaces[..visible] {
+            let color = if iface.name.starts_with("en") {
+                p.cyan
+            } else {
+                p.purple
+            };
+            let active =
+                active_interface.is_some_and(|name| name.eq_ignore_ascii_case(&iface.name));
+            let hit = paint_chip(ui, iface.name.clone(), color, Sense::click(), active);
+            if hit.clicked() {
+                clicked = Some(iface.name.clone());
+            }
+            if hit.hovered() {
+                hit.on_hover_text(interface_tooltip(lang, iface, snapshot, active));
+            }
         }
-        if seen.len() > visible {
-            paint_chip(ui, format!("+{}", seen.len() - visible), p.dim);
+        if interfaces.len() > visible {
+            paint_chip(
+                ui,
+                format!("+{}", interfaces.len() - visible),
+                p.dim,
+                Sense::hover(),
+                false,
+            );
         }
-    });
+        clicked
+    })
+    .inner
 }
 
-fn paint_chip(ui: &mut Ui, text: String, color: Color32) {
+fn paint_chip(ui: &mut Ui, text: String, color: Color32, sense: Sense, active: bool) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text, FontId::monospace(9.5), color);
-    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 16.0), Sense::hover());
+    let (rect, hit) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 16.0), sense);
+    let highlighted = active || (sense.senses_click() && (hit.hovered() || hit.has_focus()));
+    let (fill, border) = if highlighted {
+        (0.18, 0.75)
+    } else {
+        (0.08, 0.45)
+    };
     let painter = ui.painter();
     painter.rect(
         rect,
         3,
-        color.gamma_multiply(0.08),
-        Stroke::new(1.0, color.gamma_multiply(0.45)),
+        color.gamma_multiply(fill),
+        Stroke::new(1.0, color.gamma_multiply(border)),
         StrokeKind::Inside,
     );
     let pos = pos2(rect.left() + 5.0, rect.center().y - galley.size().y / 2.0);
     painter.galley(pos, galley, color);
+    hit
 }
 
 #[rustfmt::skip]
